@@ -140,6 +140,58 @@ func (c *Client) GetJSON(ctx context.Context, apiPath string, target any) error 
 	return json.NewDecoder(resp.Body).Decode(target)
 }
 
+// GetPodLogs fetches container logs for a Pod directly from the Kubernetes API server
+// (/api/v1/namespaces/{ns}/pods/{pod}/log). If previous is true, fetches logs from the
+// previously terminated container instance.
+func (c *Client) GetPodLogs(ctx context.Context, namespace, podName, containerName string, previous bool, tailLines int) (string, error) {
+	if podName == "" {
+		return "", fmt.Errorf("podName is required")
+	}
+	if namespace == "" {
+		namespace = "default"
+	}
+	if tailLines <= 0 {
+		tailLines = 100
+	}
+	if c.simulate {
+		return fmt.Sprintf("[simulated pod log] namespace=%s pod=%s container=%s previous=%v: process exited with non-zero error status",
+			namespace, podName, containerName, previous), nil
+	}
+
+	var params []string
+	params = append(params, fmt.Sprintf("tailLines=%d", tailLines))
+	if containerName != "" {
+		params = append(params, "container="+containerName)
+	}
+	if previous {
+		params = append(params, "previous=true")
+	}
+	apiPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log?%s", namespace, podName, strings.Join(params, "&"))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiServer+apiPath, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "text/plain")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("GET %s returned %d: %s", apiPath, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return string(body), nil
+}
+
 // DeletePod deletes a Pod (e.g. to force immediate StatefulSet recreation with updated memory limits after CrashLoopBackOff).
 func (c *Client) DeletePod(ctx context.Context, namespace, podName, description string) error {
 	if podName == "" {
@@ -326,10 +378,243 @@ func (c *Client) CreateRemediationRequestCRD(ctx context.Context, namespace, nam
 	return c.doPost(ctx, apiPath, payloadJSON, fmt.Sprintf("Create RemediationRequest CRD %s/%s awaiting admin approval", namespace, name))
 }
 
-// PatchGenericResource applies a strategic or merge patch to any Kubernetes/OpenShift resource.
+// PatchRemediationRequestStatus updates the /status subresource of a kubedoctor.io/v1alpha1 RemediationRequest CRD.
+func (c *Client) PatchRemediationRequestStatus(ctx context.Context, namespace, name, payloadJSON, description string) error {
+	if namespace == "" {
+		namespace = "kube-doctor-system"
+	}
+	apiPath := fmt.Sprintf("/apis/kubedoctor.io/v1alpha1/namespaces/%s/remediationrequests/%s/status", namespace, name)
+	return c.doPatch(ctx, apiPath, "application/merge-patch+json", payloadJSON, description)
+}
+
+// PatchGenericResource applies a patch to any Kubernetes/OpenShift resource.
+// Built-in API groups use strategic-merge-patch so lists such as spec.template.spec.containers
+// are merged by name (a JSON merge-patch would REPLACE the whole list and drop required fields
+// like image, causing a 422). Custom resources do not support strategic merge, so they use merge-patch.
 func (c *Client) PatchGenericResource(ctx context.Context, apiVersion, kind, namespace, name, payloadJSON, description string) error {
 	apiPath := buildResourcePath(apiVersion, kind, namespace, name)
-	return c.doPatch(ctx, apiPath, "application/merge-patch+json", payloadJSON, description)
+	contentType := "application/merge-patch+json"
+	if isBuiltinAPIVersion(apiVersion) {
+		contentType = "application/strategic-merge-patch+json"
+	}
+	return c.doPatch(ctx, apiPath, contentType, payloadJSON, description)
+}
+
+func isBuiltinAPIVersion(apiVersion string) bool {
+	if apiVersion == "" || apiVersion == "v1" {
+		return true
+	}
+	switch strings.SplitN(apiVersion, "/", 2)[0] {
+	case "apps", "batch", "autoscaling", "policy", "networking.k8s.io", "rbac.authorization.k8s.io",
+		"storage.k8s.io", "certificates.k8s.io", "scheduling.k8s.io", "discovery.k8s.io", "coordination.k8s.io":
+		return true
+	}
+	return false
+}
+
+// GetResourceJSON reads any Kubernetes/OpenShift resource into target.
+func (c *Client) GetResourceJSON(ctx context.Context, apiVersion, kind, namespace, name string, target any) error {
+	return c.GetJSON(ctx, buildResourcePath(apiVersion, kind, namespace, name), target)
+}
+
+// ResourceExists reports whether a resource exists. Only a definitive 404 returns false;
+// other errors (e.g. 403, network) return true so the caller surfaces the real API error.
+func (c *Client) ResourceExists(ctx context.Context, apiVersion, kind, namespace, name string) bool {
+	if c.simulate {
+		return true
+	}
+	if name == "" {
+		return false
+	}
+	var tmp map[string]any
+	err := c.GetResourceJSON(ctx, apiVersion, kind, namespace, name, &tmp)
+	return err == nil || !strings.Contains(err.Error(), " returned 404")
+}
+
+// CreateGenericResource POSTs a full manifest to the resource's collection endpoint.
+func (c *Client) CreateGenericResource(ctx context.Context, apiVersion, kind, namespace, payloadJSON, description string) error {
+	collection := strings.TrimSuffix(buildResourcePath(apiVersion, kind, namespace, "x"), "/x")
+	return c.doPost(ctx, collection, payloadJSON, description)
+}
+
+// ApproveCSR approves a CertificateSigningRequest via the /approval subresource.
+// Patching status.conditions on the main resource is silently ignored by the API server.
+func (c *Client) ApproveCSR(ctx context.Context, name, message string) error {
+	apiPath := "/apis/certificates.k8s.io/v1/certificatesigningrequests/" + name
+	if c.simulate {
+		c.recordAudit("PUT", apiPath+"/approval", "", true, http.StatusOK, message)
+		return nil
+	}
+	var csr map[string]any
+	if err := c.GetJSON(ctx, apiPath, &csr); err != nil {
+		return err
+	}
+	status, _ := csr["status"].(map[string]any)
+	if status == nil {
+		status = map[string]any{}
+	}
+	conds, _ := status["conditions"].([]any)
+	for _, cnd := range conds {
+		if m, ok := cnd.(map[string]any); ok && (m["type"] == "Approved" || m["type"] == "Denied") {
+			return nil
+		}
+	}
+	conds = append(conds, map[string]any{
+		"type":           "Approved",
+		"status":         "True",
+		"reason":         "KubeDoctorApproved",
+		"message":        message,
+		"lastUpdateTime": time.Now().UTC().Format(time.RFC3339),
+	})
+	status["conditions"] = conds
+	csr["status"] = status
+	body, _ := json.Marshal(csr)
+	return c.doRequest(ctx, http.MethodPut, apiPath+"/approval", string(body), message)
+}
+
+func (c *Client) doRequest(ctx context.Context, method, apiPath, payload, description string) error {
+	req, err := http.NewRequestWithContext(ctx, method, c.apiServer+apiPath, bytes.NewBufferString(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	c.recordAudit(method, apiPath, payload, false, resp.StatusCode, description)
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("kubernetes API %s %s returned status %d: %s", method, apiPath, resp.StatusCode, truncateBody(body))
+	}
+	return nil
+}
+
+func truncateBody(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > 300 {
+		return s[:300] + "..."
+	}
+	return s
+}
+
+// GetDefaultStorageClass queries the cluster's StorageClasses and returns the default StorageClass name,
+// falling back to "gp3-csi" in simulation mode or if none is configured.
+func (c *Client) GetDefaultStorageClass(ctx context.Context) string {
+	if c.simulate {
+		return "gp3-csi"
+	}
+	var scList struct {
+		Items []struct {
+			Metadata struct {
+				Name        string            `json:"name"`
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		} `json:"items"`
+	}
+	if err := c.GetJSON(ctx, "/apis/storage.k8s.io/v1/storageclasses", &scList); err != nil || len(scList.Items) == 0 {
+		return "gp3-csi"
+	}
+	for _, sc := range scList.Items {
+		if sc.Metadata.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" ||
+			sc.Metadata.Annotations["storageclass.beta.kubernetes.io/is-default-class"] == "true" {
+			return sc.Metadata.Name
+		}
+	}
+	return scList.Items[0].Metadata.Name
+}
+
+// RecreatePendingPVCWithStorageClass safely replaces an unbound Pending PVC with a new StorageClass
+// because PersistentVolumeClaim.spec.storageClassName is immutable in Kubernetes (PATCH returns 422).
+func (c *Client) RecreatePendingPVCWithStorageClass(ctx context.Context, namespace, pvcName, storageClassName string) error {
+	if namespace == "" {
+		namespace = "default"
+	}
+	pvcPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims/%s", namespace, pvcName)
+	listPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims", namespace)
+
+	if c.simulate {
+		c.recordAudit("DELETE", pvcPath, "", true, http.StatusOK, fmt.Sprintf("Delete Pending PVC %s/%s to update immutable storageClassName=%s", namespace, pvcName, storageClassName))
+		c.recordAudit("POST", listPath, fmt.Sprintf(`{"metadata":{"name":%q,"namespace":%q},"spec":{"storageClassName":%q}}`, pvcName, namespace, storageClassName), true, http.StatusCreated, fmt.Sprintf("Recreate PVC %s/%s with storageClassName=%s", namespace, pvcName, storageClassName))
+		return nil
+	}
+
+	var pvcObj map[string]any
+	if err := c.GetJSON(ctx, pvcPath, &pvcObj); err != nil {
+		return fmt.Errorf("failed reading PVC %s/%s: %w", namespace, pvcName, err)
+	}
+	if status, ok := pvcObj["status"].(map[string]any); ok {
+		if phase, _ := status["phase"].(string); strings.EqualFold(phase, "Bound") {
+			return fmt.Errorf("refusing to recreate PVC %s/%s because it is already Bound", namespace, pvcName)
+		}
+	}
+
+	delete(pvcObj, "status")
+	if meta, ok := pvcObj["metadata"].(map[string]any); ok {
+		delete(meta, "uid")
+		delete(meta, "resourceVersion")
+		delete(meta, "creationTimestamp")
+		delete(meta, "deletionTimestamp")
+		delete(meta, "deletionGracePeriodSeconds")
+		delete(meta, "generation")
+		delete(meta, "managedFields")
+		delete(meta, "selfLink")
+		delete(meta, "finalizers")
+		if ann, ok := meta["annotations"].(map[string]any); ok {
+			delete(ann, "kubectl.kubernetes.io/last-applied-configuration")
+			delete(ann, "pv.kubernetes.io/bind-completed")
+			delete(ann, "pv.kubernetes.io/bound-by-controller")
+			delete(ann, "volume.beta.kubernetes.io/storage-provisioner")
+			delete(ann, "volume.kubernetes.io/storage-provisioner")
+		}
+	}
+	if spec, ok := pvcObj["spec"].(map[string]any); ok {
+		if storageClassName != "" {
+			spec["storageClassName"] = storageClassName
+		}
+		delete(spec, "volumeName")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.apiServer+pvcPath, nil)
+	if err != nil {
+		return err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	c.recordAudit("DELETE", pvcPath, "", false, resp.StatusCode, fmt.Sprintf("Delete Pending PVC %s/%s before StorageClass update", namespace, pvcName))
+	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("kubernetes API DELETE %s returned status %d: %s", pvcPath, resp.StatusCode, string(bodyBytes))
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var tmp map[string]any
+		if err := c.GetJSON(ctx, pvcPath, &tmp); err != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+
+	recreateBytes, err := json.Marshal(pvcObj)
+	if err != nil {
+		return err
+	}
+	return c.doPost(ctx, listPath, string(recreateBytes), fmt.Sprintf("Recreate PVC %s/%s with storageClassName=%s", namespace, pvcName, storageClassName))
 }
 
 func buildResourcePath(apiVersion, kind, namespace, name string) string {
@@ -367,6 +652,8 @@ func PluralizeKind(kind string) string {
 	switch k {
 	case "endpoints":
 		return "endpoints"
+	case "dns":
+		return "dnses"
 	case "ingress":
 		return "ingresses"
 	case "networkpolicy":
@@ -407,7 +694,9 @@ func PluralizeKind(kind string) string {
 
 func isClusterScopedKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "node", "namespace", "persistentvolume", "storageclass", "clusteroperator", "machineconfigpool", "clusterversion", "customresourcedefinition":
+	case "node", "namespace", "persistentvolume", "storageclass", "clusteroperator", "machineconfigpool", "clusterversion", "customresourcedefinition",
+		"dns", "etcd", "imagedigestmirrorset", "imagetagmirrorset", "certificatesigningrequest", "volumeattachment",
+		"clusterrole", "clusterrolebinding", "deviceclass", "machineconfig", "priorityclass":
 		return true
 	default:
 		return false
@@ -443,7 +732,7 @@ func (c *Client) doPatch(ctx context.Context, apiPath, contentType, payload, des
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(resp.Body)
 
 	c.recordAudit("PATCH", apiPath, payload, false, resp.StatusCode, description)
 	// If testing a synthetic event where the target object does not exist yet on the live cluster,
@@ -452,7 +741,7 @@ func (c *Client) doPatch(ctx context.Context, apiPath, contentType, payload, des
 		return nil
 	}
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("kubernetes API PATCH %s returned status %d", apiPath, resp.StatusCode)
+		return fmt.Errorf("kubernetes API PATCH %s returned status %d: %s", apiPath, resp.StatusCode, truncateBody(body))
 	}
 	return nil
 }

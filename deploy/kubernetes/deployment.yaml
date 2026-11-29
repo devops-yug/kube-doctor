@@ -15,7 +15,7 @@ metadata:
   name: kube-doctor-remediator
 rules:
   - apiGroups: [""]
-    resources: ["pods", "pods/log", "events", "nodes", "nodes/proxy", "namespaces", "resourcequotas", "limitranges", "persistentvolumeclaims", "services"]
+    resources: ["pods", "pods/log", "events", "nodes", "nodes/proxy", "namespaces", "resourcequotas", "limitranges", "persistentvolumeclaims", "services", "configmaps", "serviceaccounts"]
     verbs: ["get", "list", "watch", "patch", "update", "create", "delete"]
   # Kubernetes 1.35+ GA In-Place Pod Vertical Scaling subresource
   - apiGroups: [""]
@@ -138,6 +138,17 @@ spec:
             # Connect to host Ollama running kube-doctor-1.35-ocp-4.22 (host.containers.internal on Podman/kind, or 127.0.0.1 locally)
             - name: UPSTREAM_LLM_BASE_URL
               value: "http://host.containers.internal:11434"
+            # Optional Gemini facilitator backend: create secret `kube-doctor-llm-secrets` with key `GEMINI_API_KEY`
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kube-doctor-llm-secrets
+                  key: GEMINI_API_KEY
+                  optional: true
+            - name: GEMINI_MODEL
+              value: "gemini-2.5-flash"
+            - name: LLM_PROVIDER
+              value: "auto"
           resources:
             requests:
               cpu: "200m"

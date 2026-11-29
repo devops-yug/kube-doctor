@@ -700,6 +700,10 @@ func TestLiveClientScannerHierarchyAndCRDSchema(t *testing.T) {
 	if ownerK3 != "Job" {
 		t.Fatalf("resolveOwner custom kind failed: %s", ownerK3)
 	}
+	ownerK4, ownerN4 := errClient.resolveOwner(ctx, "error-demo", nil, "error-demo-worker")
+	if ownerK4 != "Pod" || ownerN4 != "error-demo-worker" {
+		t.Fatalf("resolveOwner standalone pod failed: %s/%s", ownerK4, ownerN4)
+	}
 
 	// Test KUBERNETES_SERVICE_HOST / KUBERNETES_SERVICE_PORT env fallback
 	t.Setenv("KUBE_API_SERVER", "")
@@ -729,5 +733,295 @@ func TestLiveClientScannerHierarchyAndCRDSchema(t *testing.T) {
 	kcSrv, kcTok, kcCert, kcCA, ok := loadFromKubeconfig()
 	if !ok || kcSrv != "https://127.0.0.1:6443" || kcTok != "my-kc-token" || kcCert == nil || len(kcCA) == 0 {
 		t.Fatalf("loadFromKubeconfig failed: ok=%v srv=%s tok=%s", ok, kcSrv, kcTok)
+	}
+}
+
+func TestScanClusterHealthSkipsTerminatingAndAlreadyBumpedPods(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"gitVersion": "v1.36.4"})
+	})
+	mux.HandleFunc("/api/v1/pods", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{
+					"metadata": map[string]any{
+						"name":              "terminating-oom-0",
+						"namespace":         "payments-prod",
+						"deletionTimestamp": "2026-11-28T00:53:03Z",
+						"ownerReferences":   []map[string]any{{"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "postgres-ha"}},
+					},
+					"spec": map[string]any{
+						"containers": []map[string]any{{"name": "postgres", "resources": map[string]any{"limits": map[string]string{"memory": "32Mi"}}}},
+					},
+					"status": map[string]any{
+						"phase": "Running",
+						"containerStatuses": []map[string]any{
+							{"name": "postgres", "ready": false, "restartCount": 4, "lastState": map[string]any{"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled"}}},
+						},
+					},
+				},
+				{
+					"metadata": map[string]any{
+						"name":            "rolling-out-oom-0",
+						"namespace":       "payments-prod",
+						"ownerReferences": []map[string]any{{"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "postgres-ha"}},
+					},
+					"spec": map[string]any{
+						"containers": []map[string]any{{"name": "postgres", "resources": map[string]any{"limits": map[string]string{"memory": "32Mi"}}}},
+					},
+					"status": map[string]any{
+						"phase": "Running",
+						"containerStatuses": []map[string]any{
+							{"name": "postgres", "ready": false, "restartCount": 2, "lastState": map[string]any{"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled"}}},
+						},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/payments-prod/statefulsets/postgres-ha", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": map[string]any{
+						"containers": []map[string]any{{"name": "postgres", "resources": map[string]any{"limits": map[string]string{"memory": "288Mi"}}}},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	t.Setenv("KUBE_API_SERVER", srv.URL)
+	t.Setenv("KUBE_BEARER_TOKEN", "tok")
+	t.Setenv("KUBE_SIMULATION_MODE", "false")
+
+	kc := NewClient()
+	events, err := kc.ScanClusterHealth(context.Background())
+	if err != nil {
+		t.Fatalf("ScanClusterHealth failed: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events for terminating and already-bumped pods, got %d: %+v", len(events), events)
+	}
+}
+
+func TestGetDefaultStorageClassAndRecreatePendingPVC(t *testing.T) {
+	deleted := false
+	recreatedSC := ""
+	pvcPhase := "Pending"
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/storage.k8s.io/v1/storageclasses", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{"metadata": map[string]any{"name": "fast-nvme"}},
+				{"metadata": map[string]any{"name": "standard", "annotations": map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}}},
+			},
+		})
+	})
+	mux.HandleFunc("/api/v1/namespaces/storage-demo/persistentvolumeclaims/misconfigured-pvc", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			if deleted {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "PersistentVolumeClaim",
+				"metadata": map[string]any{
+					"name":            "misconfigured-pvc",
+					"namespace":       "storage-demo",
+					"uid":             "pvc-uid-1",
+					"resourceVersion": "99",
+				},
+				"spec": map[string]any{
+					"storageClassName": "nonexistent-fast-ssd",
+					"accessModes":      []string{"ReadWriteOnce"},
+					"resources":        map[string]any{"requests": map[string]string{"storage": "10Gi"}},
+				},
+				"status": map[string]any{"phase": pvcPhase},
+			})
+		case http.MethodDelete:
+			deleted = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	mux.HandleFunc("/api/v1/namespaces/storage-demo/persistentvolumeclaims", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var body struct {
+				Metadata map[string]any `json:"metadata"`
+				Spec     struct {
+					StorageClassName string `json:"storageClassName"`
+				} `json:"spec"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			recreatedSC = body.Spec.StorageClassName
+			if _, hasUID := body.Metadata["uid"]; hasUID {
+				t.Fatalf("expected server-managed uid stripped from recreated PVC")
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	t.Setenv("KUBE_API_SERVER", srv.URL)
+	t.Setenv("KUBE_BEARER_TOKEN", "tok")
+	t.Setenv("KUBE_SIMULATION_MODE", "false")
+
+	kc := NewClient()
+	ctx := context.Background()
+
+	sc := kc.GetDefaultStorageClass(ctx)
+	if sc != "standard" {
+		t.Fatalf("expected default StorageClass 'standard', got %q", sc)
+	}
+
+	if err := kc.RecreatePendingPVCWithStorageClass(ctx, "storage-demo", "misconfigured-pvc", sc); err != nil {
+		t.Fatalf("RecreatePendingPVCWithStorageClass failed: %v", err)
+	}
+	if !deleted || recreatedSC != "standard" {
+		t.Fatalf("expected Pending PVC deleted and recreated with standard, got deleted=%v recreatedSC=%q", deleted, recreatedSC)
+	}
+
+	// Verify Bound PVC is never deleted
+	deleted = false
+	pvcPhase = "Bound"
+	if err := kc.RecreatePendingPVCWithStorageClass(ctx, "storage-demo", "misconfigured-pvc", sc); err == nil {
+		t.Fatal("expected error refusing to recreate already Bound PVC")
+	}
+}
+
+func TestStrategicMergePatchApproveCSRAndClusterScopedKinds(t *testing.T) {
+	var deployPatchCT string
+	var crdPatchCT string
+	csrApproved := false
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/apps/v1/namespaces/prod/deployments/api", func(w http.ResponseWriter, r *http.Request) {
+		deployPatchCT = r.Header.Get("Content-Type")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	mux.HandleFunc("/apis/postgresql.cnpg.io/v1/namespaces/prod/clusters/pg", func(w http.ResponseWriter, r *http.Request) {
+		crdPatchCT = r.Header.Get("Content-Type")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	mux.HandleFunc("/apis/certificates.k8s.io/v1/certificatesigningrequests/csr-1", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apiVersion": "certificates.k8s.io/v1",
+			"kind":       "CertificateSigningRequest",
+			"metadata":   map[string]any{"name": "csr-1"},
+			"status":     map[string]any{},
+		})
+	})
+	mux.HandleFunc("/apis/certificates.k8s.io/v1/certificatesigningrequests/csr-1/approval", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			csrApproved = true
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	t.Setenv("KUBE_API_SERVER", srv.URL)
+	t.Setenv("KUBE_BEARER_TOKEN", "tok")
+	t.Setenv("KUBE_SIMULATION_MODE", "false")
+
+	kc := NewClient()
+	ctx := context.Background()
+
+	if err := kc.PatchGenericResource(ctx, "apps/v1", "Deployment", "prod", "api", `{}`, "patch deploy"); err != nil {
+		t.Fatalf("PatchGenericResource Deployment failed: %v", err)
+	}
+	if deployPatchCT != "application/strategic-merge-patch+json" {
+		t.Fatalf("expected strategic-merge-patch+json for Deployment, got %q", deployPatchCT)
+	}
+
+	if err := kc.PatchGenericResource(ctx, "postgresql.cnpg.io/v1", "Cluster", "prod", "pg", `{}`, "patch crd"); err != nil {
+		t.Fatalf("PatchGenericResource Cluster failed: %v", err)
+	}
+	if crdPatchCT != "application/merge-patch+json" {
+		t.Fatalf("expected merge-patch+json for CRD, got %q", crdPatchCT)
+	}
+
+	if err := kc.ApproveCSR(ctx, "csr-1", "approved"); err != nil || !csrApproved {
+		t.Fatalf("ApproveCSR failed: err=%v approved=%v", err, csrApproved)
+	}
+
+	if p := buildResourcePath("operator.openshift.io/v1", "DNS", "openshift-dns-operator", "default"); p != "/apis/operator.openshift.io/v1/dnses/default" {
+		t.Fatalf("unexpected DNS path: %s", p)
+	}
+	if p := buildResourcePath("config.openshift.io/v1", "ImageDigestMirrorSet", "openshift-config", "registry-mirrors"); p != "/apis/config.openshift.io/v1/imagedigestmirrorsets/registry-mirrors" {
+		t.Fatalf("unexpected ImageDigestMirrorSet path: %s", p)
+	}
+}
+
+func TestScanClusterHealthDetectsReplicaSetFailure(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"gitVersion": "v1.36.4"})
+	})
+	mux.HandleFunc("/apis/apps/v1/replicasets", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{
+					"metadata": map[string]any{
+						"name":            "audit-collector-7d9f",
+						"namespace":       "rbac-demo",
+						"ownerReferences": []map[string]any{{"apiVersion": "apps/v1", "kind": "Deployment", "name": "audit-collector"}},
+					},
+					"spec": map[string]any{"replicas": 1},
+					"status": map[string]any{
+						"replicas":      0,
+						"readyReplicas": 0,
+						"conditions": []map[string]any{
+							{
+								"type":    "ReplicaFailure",
+								"status":  "True",
+								"reason":  "FailedCreate",
+								"message": `pods "audit-collector-7d9f-abc" is forbidden: error looking up service account rbac-demo/audit-writer-sa: serviceaccount "audit-writer-sa" not found`,
+							},
+						},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	t.Setenv("KUBE_API_SERVER", srv.URL)
+	t.Setenv("KUBE_BEARER_TOKEN", "tok")
+	t.Setenv("KUBE_SIMULATION_MODE", "false")
+
+	kc := NewClient()
+	events, err := kc.ScanClusterHealth(context.Background())
+	if err != nil {
+		t.Fatalf("ScanClusterHealth failed: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected 1 ReplicaFailure event, got %d: %+v", len(events), events)
+	}
+	if events[0].OwnerKind != "Deployment" || events[0].OwnerName != "audit-collector" || events[0].Reason != "FailedCreate" {
+		t.Fatalf("unexpected ReplicaFailure event: %+v", events[0])
 	}
 }

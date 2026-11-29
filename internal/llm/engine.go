@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -54,11 +55,16 @@ type Engine struct {
 	k8sMCPClient      *mcp.K8sMCPClient
 	upstreamBaseURL   string
 	upstreamAPIKey    string
+	llmProvider       string
+	geminiConfig      GeminiConfig
 	httpClient        *http.Client
 }
 
-// NewEngine creates a new specialized LLM Engine wired to RAG, Remediation, live K8s API, and containers/kubernetes-mcp-server.
+// NewEngine creates a new specialized LLM Engine wired to RAG, Remediation, live K8s API,
+// containers/kubernetes-mcp-server, and Gemini / Ollama / vLLM backends.
 // Defaults UPSTREAM_LLM_BASE_URL to http://127.0.0.1:11434 (Ollama) if not explicitly set.
+// When GEMINI_API_KEY is set (and LLM_PROVIDER is "auto" or "gemini"), kube-doctor uses
+// Gemini as its reasoning backend while acting as the governed MCP facilitator.
 func NewEngine(ragEngine *rag.Engine, remEngine *remediation.Engine, k8sClient ...*k8s.Client) *Engine {
 	var kc *k8s.Client
 	if len(k8sClient) > 0 {
@@ -68,6 +74,10 @@ func NewEngine(ragEngine *rag.Engine, remEngine *remediation.Engine, k8sClient .
 	if upstreamURL == "" && os.Getenv("DISABLE_UPSTREAM_LLM") != "true" {
 		upstreamURL = "http://127.0.0.1:11434"
 	}
+	provider := strings.ToLower(strings.TrimSpace(os.Getenv("LLM_PROVIDER")))
+	if provider == "" {
+		provider = "auto"
+	}
 	return &Engine{
 		ragEngine:         ragEngine,
 		remediationEngine: remEngine,
@@ -75,16 +85,48 @@ func NewEngine(ragEngine *rag.Engine, remEngine *remediation.Engine, k8sClient .
 		k8sMCPClient:      mcp.NewK8sMCPClient(),
 		upstreamBaseURL:   upstreamURL,
 		upstreamAPIKey:    os.Getenv("UPSTREAM_LLM_API_KEY"),
+		llmProvider:       provider,
+		geminiConfig:      loadGeminiConfigFromEnv(),
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: 60 * time.Second,
 			Transport: &http.Transport{
 				DialContext: (&net.Dialer{
-					Timeout:   2 * time.Second,
+					Timeout:   5 * time.Second,
 					KeepAlive: 15 * time.Second,
 				}).DialContext,
-				ResponseHeaderTimeout: 20 * time.Second,
+				ResponseHeaderTimeout: 45 * time.Second,
 			},
 		},
+	}
+}
+
+// SetK8sMCPClient injects a shared K8sMCPClient so all MCP calls across remediation,
+// Gemini facilitation, and MCP server share the same transport and call log.
+func (e *Engine) SetK8sMCPClient(client *mcp.K8sMCPClient) {
+	if client != nil {
+		e.k8sMCPClient = client
+	}
+}
+
+// LLMProviderInfo returns metadata about the active LLM backend (Gemini vs Ollama/vLLM vs built-in).
+func (e *Engine) LLMProviderInfo() map[string]any {
+	active := "built-in-specialist"
+	model := DefaultModelName
+	if e.IsGeminiEnabled() {
+		active = "gemini"
+		model = e.geminiConfig.Model
+	} else if e.upstreamBaseURL != "" {
+		active = "upstream-openai-compatible"
+		model = DefaultModelName
+	}
+	return map[string]any{
+		"activeProvider":       active,
+		"configuredProvider":   e.llmProvider,
+		"model":                model,
+		"geminiConfigured":     e.geminiConfig.APIKey != "",
+		"geminiModel":          e.geminiConfig.Model,
+		"geminiMaxToolRounds":  e.geminiConfig.MaxToolRounds,
+		"mcpGovernanceEnabled": true,
 	}
 }
 
@@ -98,20 +140,38 @@ func (e *Engine) DiagnoseAndRemediateEvent(ctx context.Context, ev types.Diagnos
 
 	// 1. Pull live telemetry via containers/kubernetes-mcp-server tools (pods_get, pods_log, resources_get)
 	var mcpTelemetry []string
+	podLogs := strings.TrimSpace(ev.PodLogs)
 	if e.k8sMCPClient != nil {
 		if ev.PodName != "" {
 			if podOut, err := e.k8sMCPClient.GetPod(ctx, ev.Namespace, ev.PodName); err == nil && podOut != "" {
 				mcpTelemetry = append(mcpTelemetry, fmt.Sprintf("pods_get(%s/%s): %s", ev.Namespace, ev.PodName, truncateStr(podOut, 600)))
 			}
-			if logOut, err := e.k8sMCPClient.GetPodLogs(ctx, ev.Namespace, ev.PodName, ev.ContainerName, true, 30); err == nil && logOut != "" {
-				mcpTelemetry = append(mcpTelemetry, fmt.Sprintf("pods_log(%s/%s): %s", ev.Namespace, ev.PodName, truncateStr(logOut, 400)))
+			if podLogs == "" {
+				// For Error-state pods, try current container logs first, then previous terminated logs
+				if logOut, err := e.k8sMCPClient.GetPodLogs(ctx, ev.Namespace, ev.PodName, ev.ContainerName, false, 100); err == nil && strings.TrimSpace(logOut) != "" {
+					podLogs = strings.TrimSpace(logOut)
+				} else if logOut, err := e.k8sMCPClient.GetPodLogs(ctx, ev.Namespace, ev.PodName, ev.ContainerName, true, 100); err == nil && strings.TrimSpace(logOut) != "" {
+					podLogs = strings.TrimSpace(logOut)
+				}
 			}
 		}
-		if ev.OwnerName != "" && ev.OwnerKind != "" {
+		if ev.OwnerName != "" && ev.OwnerKind != "" && !strings.EqualFold(ev.OwnerKind, "Pod") {
 			if wlOut, err := e.k8sMCPClient.GetResource(ctx, "apps/v1", ev.OwnerKind, ev.Namespace, ev.OwnerName); err == nil && wlOut != "" {
 				mcpTelemetry = append(mcpTelemetry, fmt.Sprintf("resources_get(%s/%s): %s", ev.OwnerKind, ev.OwnerName, truncateStr(wlOut, 400)))
 			}
 		}
+	}
+	// Fallback to live Kubernetes API pod logs when MCP is simulated or returned empty
+	if podLogs == "" && e.k8sClient != nil && ev.PodName != "" {
+		if logOut, err := e.k8sClient.GetPodLogs(ctx, ev.Namespace, ev.PodName, ev.ContainerName, false, 100); err == nil && strings.TrimSpace(logOut) != "" {
+			podLogs = strings.TrimSpace(logOut)
+		} else if logOut, err := e.k8sClient.GetPodLogs(ctx, ev.Namespace, ev.PodName, ev.ContainerName, true, 100); err == nil && strings.TrimSpace(logOut) != "" {
+			podLogs = strings.TrimSpace(logOut)
+		}
+	}
+	if podLogs != "" {
+		ev.PodLogs = podLogs
+		mcpTelemetry = append(mcpTelemetry, fmt.Sprintf("pods_log(%s/%s): %s", ev.Namespace, ev.PodName, truncateStr(podLogs, 2000)))
 	}
 
 	// 2. Retrieve specialized K8s >= 1.35 / OCP >= 4.22 RAG runbooks
@@ -124,17 +184,38 @@ func (e *Engine) DiagnoseAndRemediateEvent(ctx context.Context, ev types.Diagnos
 		return nil, "", err
 	}
 
-	// 4. Ask the LLM (upstream vLLM/Ollama fine-tuned model or built-in specialist synthesizer)
-	// to produce the final RootCauseAnalysis incorporating live MCP telemetry and RAG knowledge.
+	// 4. Ask the LLM (Gemini with governed MCP facilitator, or upstream vLLM/Ollama, or built-in synthesizer)
+	// to produce the final RootCauseAnalysis incorporating live pod logs, MCP telemetry, and RAG knowledge.
 	telemetrySummary := strings.Join(mcpTelemetry, "\n")
 	prompt := fmt.Sprintf(
-		"Autonomous Cluster Trigger: namespace=%s pod=%s owner=%s/%s reason=%s exitCode=%d currentMemoryLimit=%s quota=%s (%s/%s). Message: %s",
-		ev.Namespace, ev.PodName, ev.OwnerKind, ev.OwnerName, ev.Reason, ev.ExitCode,
+		"Autonomous Cluster Trigger: namespace=%s pod=%s container=%s owner=%s/%s reason=%s exitCode=%d currentMemoryLimit=%s quota=%s (%s/%s). Message: %s",
+		ev.Namespace, ev.PodName, ev.ContainerName, ev.OwnerKind, ev.OwnerName, ev.Reason, ev.ExitCode,
 		ev.CurrentMemoryLim, ev.QuotaName, ev.QuotaMemoryUsed, ev.QuotaMemoryLimit, ev.Message,
 	)
 
 	var llmReasoning string
-	if e.upstreamBaseURL != "" {
+	if e.IsGeminiEnabled() {
+		userContent := prompt
+		if telemetrySummary != "" {
+			userContent += "\n\nLive MCP Telemetry & Pod Logs:\n" + telemetrySummary
+		}
+		gemMsgs := []types.ChatMessage{{Role: "user", Content: userContent}}
+		if gemRes, gemErr := e.callGeminiWithMCPFacilitator(ctx, gemMsgs, ragDocs, assessment, &ev); gemErr == nil && gemRes != nil {
+			if len(gemRes.CommandTrace) > 0 {
+				assessment.MCPCommandTrace = append(assessment.MCPCommandTrace, gemRes.CommandTrace...)
+			}
+			for _, staged := range gemRes.StagedActions {
+				staged.StepOrder = len(assessment.PlannedActions) + 1
+				assessment.PlannedActions = append(assessment.PlannedActions, staged)
+			}
+			if gemRes.Text != "" {
+				llmReasoning = gemRes.Text
+				assessment.RootCauseAnalysis = llmReasoning
+			}
+		} else if gemErr != nil {
+			log.Printf("[LLM/GEMINI] DiagnoseAndRemediateEvent facilitator error (falling back to built-in specialist): %v", gemErr)
+		}
+	} else if e.upstreamBaseURL != "" {
 		chatReq := types.ChatCompletionRequest{
 			Model: DefaultModelName,
 			Messages: []types.ChatMessage{
@@ -216,7 +297,60 @@ func (e *Engine) ChatCompletion(ctx context.Context, req types.ChatCompletionReq
 		assessment, _ = e.remediationEngine.EvaluateAndAct(ctx, inferredEv)
 	}
 
-	// 4. If an upstream fine-tuned vLLM/Ollama backend is configured, call it with RAG + Triage context
+	// 4. If Gemini is enabled, run the governed MCP facilitator loop where kube-doctor mediates all tool calls
+	if e.IsGeminiEnabled() {
+		if gemRes, err := e.callGeminiWithMCPFacilitator(ctx, req.Messages, ragDocs, assessment, req.DiagnosticEvent); err == nil && gemRes != nil {
+			if assessment == nil && (len(gemRes.StagedActions) > 0 || len(gemRes.CommandTrace) > 0) {
+				assessment = &types.TriageAssessment{
+					EventID:     fmt.Sprintf("chat-%d", time.Now().UnixNano()),
+					IssueType:   types.IssuePodError,
+					Criticality: types.CriticalityP1High,
+					Severity:    types.SeveritySev2,
+					Summary:     "Gemini investigation mediated by kube-doctor MCP governance guard.",
+				}
+			}
+			if assessment != nil {
+				assessment.MCPCommandTrace = append(assessment.MCPCommandTrace, gemRes.CommandTrace...)
+				for _, staged := range gemRes.StagedActions {
+					staged.StepOrder = len(assessment.PlannedActions) + 1
+					assessment.PlannedActions = append(assessment.PlannedActions, staged)
+				}
+				if gemRes.Text != "" {
+					assessment.RootCauseAnalysis = gemRes.Text
+				}
+			}
+			reply := gemRes.Text
+			if reply == "" {
+				reply = e.synthesizeSpecialistResponse(lastUserMsg, toolResultContent, ragDocs, assessment)
+			}
+			return &types.ChatCompletionResponse{
+				ID:      fmt.Sprintf("chatcmpl-kd-gem-%d", time.Now().UnixNano()),
+				Object:  "chat.completion",
+				Created: time.Now().Unix(),
+				Model:   e.geminiConfig.Model,
+				Choices: []types.ChatCompletionChoice{
+					{
+						Index: 0,
+						Message: types.ChatMessage{
+							Role:    "assistant",
+							Content: reply,
+						},
+						FinishReason: "stop",
+					},
+				},
+				Usage: types.ChatCompletionUsage{
+					PromptTokens:     gemRes.PromptTokens,
+					CompletionTokens: gemRes.OutputTokens,
+					TotalTokens:      gemRes.TotalTokens,
+				},
+				TriageAssessment: assessment,
+			}, nil
+		} else if err != nil {
+			log.Printf("[LLM/GEMINI] ChatCompletion facilitator error (falling back): %v", err)
+		}
+	}
+
+	// 5. If an upstream fine-tuned vLLM/Ollama backend is configured, call it with RAG + Triage context
 	if e.upstreamBaseURL != "" {
 		if resp, err := e.callUpstreamModel(ctx, req, ragDocs, assessment); err == nil {
 			resp.TriageAssessment = assessment
@@ -478,6 +612,12 @@ func inferDiagnosticEventFromPrompt(text string) (types.DiagnosticEvent, bool) {
 			ev.QuotaMemoryLimit = "2Gi"
 			ev.QuotaMemoryUsed = "1800Mi"
 		}
+		return ev, true
+	}
+
+	if strings.Contains(lower, "pod error") || strings.Contains(lower, "error status") || strings.Contains(lower, "status=error") {
+		ev.Reason = "Error"
+		ev.ExitCode = 1
 		return ev, true
 	}
 

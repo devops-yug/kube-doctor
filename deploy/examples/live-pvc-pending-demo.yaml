@@ -1,0 +1,74 @@
+# Live Pending Pod & Misconfigured PVC Demo (Kubernetes >= 1.35 / OpenShift >= 4.22)
+#
+# What this manifest creates:
+# 1. Namespace `storage-demo`
+# 2. PersistentVolumeClaim `misconfigured-pvc` referencing a nonexistent StorageClass (`nonexistent-fast-ssd`)
+# 3. Deployment `orders-api` mounting `misconfigured-pvc`
+#
+# Expected cluster failure:
+# - `misconfigured-pvc` remains in `Pending` phase (`ProvisioningFailed` / `StorageClass "nonexistent-fast-ssd" not found`).
+# - Pod `orders-api-*` remains in `Pending` state (`Unbound immediate PersistentVolumeClaims`).
+# - kube-doctor's autonomous watcher detects the Pending PVC (`PVC_BINDING_PENDING`) and stages
+#   a RemediationRequest / GitOps PR to reconcile `storageClassName`.
+#
+# Usage:
+#   kubectl apply -f deploy/examples/live-pvc-pending-demo.yaml
+#   kubectl -n storage-demo get pvc,pods
+#   curl -s http://localhost:8080/v1/incidents | jq
+#
+# Cleanup:
+#   kubectl delete -f deploy/examples/live-pvc-pending-demo.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: storage-demo
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: misconfigured-pvc
+  namespace: storage-demo
+spec:
+  storageClassName: nonexistent-fast-ssd
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-api
+  namespace: storage-demo
+  labels:
+    app: orders-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders-api
+  template:
+    metadata:
+      labels:
+        app: orders-api
+    spec:
+      containers:
+        - name: api
+          image: busybox:1.36
+          command: ["sh", "-c", "echo 'orders-api started'; sleep 3600"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/orders
+          resources:
+            requests:
+              cpu: "25m"
+              memory: "32Mi"
+            limits:
+              cpu: "100m"
+              memory: "64Mi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: misconfigured-pvc

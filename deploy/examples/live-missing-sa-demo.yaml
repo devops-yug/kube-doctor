@@ -1,0 +1,55 @@
+# Live Missing ServiceAccount (ReplicaSet FailedCreate) Demo (Kubernetes >= 1.35 / OpenShift >= 4.22)
+#
+# What this manifest creates:
+# 1. Namespace `rbac-demo`
+# 2. Deployment `audit-collector` referencing a nonexistent ServiceAccount (`audit-writer-sa`)
+#
+# Expected cluster failure:
+# - Deployment `audit-collector` remains at `0/1` ready replicas (`ReplicaFailure=True`).
+# - ReplicaSet emits `FailedCreate` event:
+#   `pods "audit-collector-..." is forbidden: error looking up service account rbac-demo/audit-writer-sa: serviceaccount "audit-writer-sa" not found`
+#
+# Usage:
+#   kubectl apply -f deploy/examples/live-missing-sa-demo.yaml
+#   kubectl -n rbac-demo get deploy,rs,events
+#   curl -s -X POST http://localhost:8080/v1/chat/completions \
+#     -H "Content-Type: application/json" \
+#     -d '{"messages":[{"role":"user","content":"Investigate why Deployment rbac-demo/audit-collector has 0 ready pods"}]}' | jq
+#
+# Cleanup:
+#   kubectl delete -f deploy/examples/live-missing-sa-demo.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rbac-demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audit-collector
+  namespace: rbac-demo
+  labels:
+    app: audit-collector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: audit-collector
+  template:
+    metadata:
+      labels:
+        app: audit-collector
+    spec:
+      serviceAccountName: audit-writer-sa
+      containers:
+        - name: collector
+          image: busybox:1.36
+          command: ["sh", "-c", "echo 'audit-collector running'; sleep 3600"]
+          resources:
+            requests:
+              cpu: "25m"
+              memory: "32Mi"
+            limits:
+              cpu: "100m"
+              memory: "64Mi"

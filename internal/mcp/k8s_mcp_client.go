@@ -102,6 +102,13 @@ func (c *K8sMCPClient) SetServerURL(url string) {
 	c.simulate = c.serverURL == "" && c.command == ""
 }
 
+// IsSimulated returns true when no live containers/kubernetes-mcp-server endpoint or command is configured.
+func (c *K8sMCPClient) IsSimulated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.simulate
+}
+
 // CallTool invokes a tool on containers/kubernetes-mcp-server using MCP JSON-RPC 2.0 (tools/call).
 func (c *K8sMCPClient) CallTool(ctx context.Context, toolName string, arguments map[string]any) (string, error) {
 	if c.simulate {
@@ -207,6 +214,45 @@ func (c *K8sMCPClient) ScaleResource(ctx context.Context, apiVersion, kind, name
 	return c.CallTool(ctx, ToolResourcesScale, args)
 }
 
+// DeleteResource calls `resources_delete` on containers/kubernetes-mcp-server.
+func (c *K8sMCPClient) DeleteResource(ctx context.Context, apiVersion, kind, namespace, name string) (string, error) {
+	args := map[string]any{
+		"apiVersion": apiVersion,
+		"kind":       kind,
+		"name":       name,
+	}
+	if namespace != "" {
+		args["namespace"] = namespace
+	}
+	return c.CallTool(ctx, ToolResourcesDelete, args)
+}
+
+// DeletePod calls `pods_delete` on containers/kubernetes-mcp-server.
+func (c *K8sMCPClient) DeletePod(ctx context.Context, namespace, name string) (string, error) {
+	args := map[string]any{
+		"name": name,
+	}
+	if namespace != "" {
+		args["namespace"] = namespace
+	}
+	return c.CallTool(ctx, ToolPodsDelete, args)
+}
+
+// ExecPod calls `pods_exec` on containers/kubernetes-mcp-server.
+func (c *K8sMCPClient) ExecPod(ctx context.Context, namespace, name, container string, command []string) (string, error) {
+	args := map[string]any{
+		"name":    name,
+		"command": command,
+	}
+	if namespace != "" {
+		args["namespace"] = namespace
+	}
+	if container != "" {
+		args["container"] = container
+	}
+	return c.CallTool(ctx, ToolPodsExec, args)
+}
+
 // CallRecords returns the log of all calls made to containers/kubernetes-mcp-server.
 func (c *K8sMCPClient) CallRecords() []MCPCallRecord {
 	c.mu.Lock()
@@ -307,44 +353,105 @@ func (c *K8sMCPClient) callStdio(ctx context.Context, toolName string, arguments
 }
 
 func parseMCPToolResponse(raw []byte) (string, error) {
-	// Support both standard JSON-RPC response and SSE-framed Streamable HTTP response
-	payload := strings.TrimSpace(string(raw))
-	for _, line := range strings.Split(payload, "\n") {
+	// Support both standard JSON-RPC response and multi-event SSE-framed Streamable HTTP responses.
+	// containers/kubernetes-mcp-server may emit JSON-RPC notifications (e.g. "notifications/message")
+	// in earlier SSE `data:` frames before the actual tool response frame carrying `result` or `error`.
+	trimmed := strings.TrimSpace(string(raw))
+	var candidates []string
+	for _, line := range strings.Split(trimmed, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "data:") {
-			payload = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			break
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data != "" {
+				candidates = append(candidates, data)
+			}
+		}
+	}
+	if len(candidates) == 0 && trimmed != "" {
+		candidates = append(candidates, trimmed)
+	}
+
+	type mcpEnvelope struct {
+		Method string          `json:"method,omitempty"`
+		Result json.RawMessage `json:"result,omitempty"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error,omitempty"`
+	}
+
+	var selectedPayload string
+	var selectedEnv mcpEnvelope
+	foundResponse := false
+
+	for _, cand := range candidates {
+		var env mcpEnvelope
+		if err := json.Unmarshal([]byte(cand), &env); err != nil {
+			continue
+		}
+		// Skip JSON-RPC notifications (e.g., notifications/message) that have no result/error
+		if env.Method != "" && len(env.Result) == 0 && env.Error == nil {
+			continue
+		}
+		if len(env.Result) > 0 || env.Error != nil {
+			selectedPayload = cand
+			selectedEnv = env
+			foundResponse = true
 		}
 	}
 
-	var parsed struct {
-		Result struct {
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"result"`
-		Error *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
+	if !foundResponse {
+		// If the server only sent a notification (e.g. "Resource not found"), surface it as an error
+		// rather than returning raw JSON-RPC notification envelopes as container logs.
+		for _, cand := range candidates {
+			var notif struct {
+				Method string `json:"method"`
+				Params struct {
+					Data string `json:"data"`
+				} `json:"params"`
+			}
+			if err := json.Unmarshal([]byte(cand), &notif); err == nil && notif.Method != "" {
+				if notif.Params.Data != "" {
+					return "", fmt.Errorf("MCP notification (%s): %s", notif.Method, notif.Params.Data)
+				}
+				return "", fmt.Errorf("MCP returned notification %q without tool result", notif.Method)
+			}
+		}
+		return trimmed, nil
 	}
-	if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
-		return payload, nil
+
+	if selectedEnv.Error != nil {
+		return "", fmt.Errorf("MCP tool error (%d): %s", selectedEnv.Error.Code, selectedEnv.Error.Message)
 	}
-	if parsed.Error != nil {
-		return "", fmt.Errorf("MCP tool error (%d): %s", parsed.Error.Code, parsed.Error.Message)
+
+	var resultObj struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
 	}
+	if err := json.Unmarshal(selectedEnv.Result, &resultObj); err != nil {
+		return selectedPayload, nil
+	}
+
 	var texts []string
-	for _, item := range parsed.Result.Content {
+	for _, item := range resultObj.Content {
 		if item.Text != "" {
 			texts = append(texts, item.Text)
 		}
 	}
-	if len(texts) > 0 {
-		return strings.Join(texts, "\n"), nil
+	joined := strings.Join(texts, "\n")
+	if resultObj.IsError {
+		if joined == "" {
+			joined = selectedPayload
+		}
+		return "", fmt.Errorf("MCP tool returned error: %s", joined)
 	}
-	return payload, nil
+	if joined != "" {
+		return joined, nil
+	}
+	return selectedPayload, nil
 }
 
 func (c *K8sMCPClient) simulateToolResponse(toolName string, args map[string]any) string {
@@ -353,6 +460,14 @@ func (c *K8sMCPClient) simulateToolResponse(toolName string, args map[string]any
 		return fmt.Sprintf("kubernetes-mcp-server: resources_create_or_update applied via Server-Side Apply (%d bytes)", len(fmt.Sprint(args["resource"])))
 	case ToolResourcesScale:
 		return fmt.Sprintf("kubernetes-mcp-server: resources_scale updated %v/%v (%v) to scale=%v", args["kind"], args["name"], args["apiVersion"], args["scale"])
+	case ToolResourcesDelete:
+		return fmt.Sprintf("kubernetes-mcp-server: resources_delete deleted %v %v/%v (%v)", args["kind"], args["namespace"], args["name"], args["apiVersion"])
+	case ToolPodsDelete:
+		return fmt.Sprintf("kubernetes-mcp-server: pods_delete deleted Pod %v/%v", args["namespace"], args["name"])
+	case ToolPodsExec:
+		return fmt.Sprintf("kubernetes-mcp-server: pods_exec executed command in Pod %v/%v", args["namespace"], args["name"])
+	case ToolPodsLog:
+		return fmt.Sprintf("kubernetes-mcp-server: logs for Pod %v/%v (container=%v, previous=%v): ERROR: process exited with non-zero status", args["namespace"], args["name"], args["container"], args["previous"])
 	case ToolPodsGet:
 		return fmt.Sprintf("kubernetes-mcp-server: Pod %v/%v status=OOMKilled exitCode=137", args["namespace"], args["name"])
 	case ToolNodesStatsSummary:
@@ -526,6 +641,49 @@ func ExportedToolSchemas() []map[string]any {
 					"scale":      map[string]any{"type": "integer"},
 				},
 				"required": []string{"apiVersion", "kind", "name"},
+			},
+		},
+		{
+			"name":        ToolResourcesDelete,
+			"description": "Delete a Kubernetes or OpenShift resource (e.g. PersistentVolumeClaim, Deployment, StatefulSet, Service) via containers/kubernetes-mcp-server (DESTRUCTIVE: gated by kube-doctor approval policy)",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"apiVersion": map[string]any{"type": "string"},
+					"kind":       map[string]any{"type": "string"},
+					"name":       map[string]any{"type": "string"},
+					"namespace":  map[string]any{"type": "string"},
+				},
+				"required": []string{"apiVersion", "kind", "name"},
+			},
+		},
+		{
+			"name":        ToolPodsDelete,
+			"description": "Delete a Kubernetes Pod in the provided namespace via containers/kubernetes-mcp-server (DESTRUCTIVE: gated by kube-doctor approval policy)",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":      map[string]any{"type": "string"},
+					"namespace": map[string]any{"type": "string"},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			"name":        ToolPodsExec,
+			"description": "Execute a command inside a running Kubernetes Pod container via containers/kubernetes-mcp-server (HIGH RISK: gated by kube-doctor approval policy)",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":      map[string]any{"type": "string"},
+					"namespace": map[string]any{"type": "string"},
+					"container": map[string]any{"type": "string"},
+					"command": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "string"},
+					},
+				},
+				"required": []string{"name", "command"},
 			},
 		},
 	}

@@ -1,0 +1,51 @@
+# OpenShift / OLM Wrong CatalogSource Subscription & InstallPlan Demo (OpenShift >= 4.22 / OLM)
+#
+# Prerequisites:
+# - Requires Operator Lifecycle Manager (OLM) CRDs (`operators.coreos.com/v1`, `operators.coreos.com/v1alpha1`),
+#   which are pre-installed on Red Hat OpenShift >= 4.22 (or kind with `operator-sdk olm install`).
+#
+# What this manifest creates:
+# 1. Namespace `olm-demo`
+# 2. OperatorGroup `olm-demo-og`
+# 3. Subscription `quay-operator-sub` pointing to a nonexistent CatalogSource (`wrong-catalog-source`)
+#    instead of `redhat-operators` in `openshift-marketplace`.
+#
+# Expected cluster failure:
+# - OLM Subscription enters `CatalogSourcesUnhealthy` / `ResolutionFailed` and cannot generate or
+#   advance the InstallPlan (`referenced catalogsource openshift-marketplace/wrong-catalog-source not found`).
+#
+# Usage:
+#   oc apply -f deploy/examples/ocp-olm-wrong-catalog-demo.yaml
+#   oc -n olm-demo get subscriptions,installplans,events
+#   curl -s -X POST http://localhost:8080/v1/chat/completions \
+#     -H "Content-Type: application/json" \
+#     -d '{"messages":[{"role":"user","content":"Investigate why OLM Subscription/InstallPlan in namespace olm-demo is stuck"}]}' | jq
+#
+# Cleanup:
+#   oc delete -f deploy/examples/ocp-olm-wrong-catalog-demo.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: olm-demo
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: olm-demo-og
+  namespace: olm-demo
+spec:
+  targetNamespaces:
+    - olm-demo
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: quay-operator-sub
+  namespace: olm-demo
+spec:
+  channel: stable-3.12
+  installPlanApproval: Manual
+  name: quay-operator
+  source: wrong-catalog-source
+  sourceNamespace: openshift-marketplace

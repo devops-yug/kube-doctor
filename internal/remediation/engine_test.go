@@ -2,6 +2,8 @@ package remediation
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/devops-yug/kube-doctor/internal/gitops"
@@ -9,8 +11,24 @@ import (
 	"github.com/devops-yug/kube-doctor/internal/types"
 )
 
-type mockMCPExecutor struct{}
+type mockMCPExecutor struct {
+	calledTools    []string
+	calledArgs     []map[string]any
+	failFirstApply bool
+	applyAttempts  int
+}
 
+func (m *mockMCPExecutor) CallTool(ctx context.Context, toolName string, arguments map[string]any) (string, error) {
+	m.calledTools = append(m.calledTools, toolName)
+	m.calledArgs = append(m.calledArgs, arguments)
+	if m.failFirstApply && toolName == "resources_create_or_update" {
+		m.applyAttempts++
+		if m.applyAttempts == 1 {
+			return "", fmt.Errorf(`Pod "error-demo-worker" is invalid: spec: Forbidden: pod updates may not change fields other than spec.containers[*].image`)
+		}
+	}
+	return "ok:" + toolName, nil
+}
 func (m *mockMCPExecutor) GetPod(ctx context.Context, namespace, name string) (string, error) {
 	return "pod", nil
 }
@@ -215,6 +233,41 @@ func TestRemediationEngineAllScenariosAndDecisions(t *testing.T) {
 			},
 			wantIssue: types.IssueNamespaceQuotaExceed,
 		},
+		{
+			name: "28. Pod Error Status Investigation",
+			ev: types.DiagnosticEvent{
+				Namespace:     "prod",
+				PodName:       "batch-worker-1",
+				ContainerName: "worker",
+				NodeName:      "kind-control-plane",
+				ExitCode:      1,
+				Reason:        "Error",
+				Message:       "container terminated with exit code 1",
+				PodLogs:       "FATAL: connection refused to postgres-ha:5432",
+			},
+			wantIssue: types.IssuePodError,
+		},
+		{
+			name: "29. CrashLoopBackOff with NodeName populated",
+			ev: types.DiagnosticEvent{
+				Namespace: "error-demo",
+				PodName:   "app-worker-1",
+				NodeName:  "kind-control-plane",
+				Reason:    "CrashLoopBackOff",
+			},
+			wantIssue: types.IssueCrashLoopBackOff,
+		},
+		{
+			name: "30. Missing ServiceAccount from ReplicaFailure",
+			ev: types.DiagnosticEvent{
+				Namespace: "rbac-demo",
+				OwnerKind: "Deployment",
+				OwnerName: "audit-collector",
+				Reason:    "FailedCreate",
+				Message:   `pods "audit-collector-7d9f-abc" is forbidden: error looking up service account rbac-demo/audit-writer-sa: serviceaccount "audit-writer-sa" not found`,
+			},
+			wantIssue: types.IssueRBACPermissionDenied,
+		},
 	}
 
 	for _, tc := range cases {
@@ -255,10 +308,66 @@ func TestRemediationEngineAllScenariosAndDecisions(t *testing.T) {
 			TargetName:       "pg-cluster",
 			PatchPayload:     `{"spec":{"resources":{"limits":{"memory":"1Gi"}}}}`,
 		},
+		{
+			TargetAPIVersion: "v1",
+			TargetKind:       "PersistentVolumeClaim",
+			TargetNamespace:  "storage-demo",
+			TargetName:       "misconfigured-pvc",
+			Operation:        "RECONCILE_PVC_STORAGECLASS",
+			PatchPayload:     `{"spec":{"storageClassName":"standard"}}`,
+		},
+		{
+			TargetAPIVersion: "v1",
+			TargetKind:       "PersistentVolumeClaim",
+			TargetNamespace:  "prod",
+			TargetName:       "stale-pvc",
+			Operation:        "MCP_TOOL_RESOURCES_DELETE",
+			PatchPayload:     `{"toolName":"resources_delete","arguments":{"apiVersion":"v1","kind":"PersistentVolumeClaim","namespace":"prod","name":"stale-pvc"}}`,
+		},
 	}
 	for _, act := range approvedActions {
 		if err := eng.ExecuteApprovedAction(ctx, act); err != nil {
 			t.Fatalf("ExecuteApprovedAction(%s) failed: %v", act.TargetKind, err)
 		}
+	}
+	if len(mcpClient.calledTools) != 1 || mcpClient.calledTools[0] != "resources_delete" {
+		t.Fatalf("expected approved MCP_TOOL_RESOURCES_DELETE to invoke resources_delete via CallTool, got %v", mcpClient.calledTools)
+	}
+}
+
+func TestExecuteApprovedActionImmutablePodRecreates(t *testing.T) {
+	t.Setenv("KUBE_SIMULATION_MODE", "true")
+
+	kc := k8s.NewClient()
+	gm := gitops.NewManager(kc)
+	mcpClient := &mockMCPExecutor{failFirstApply: true}
+	eng := NewEngine(kc, gm, mcpClient)
+
+	act := types.RemediationAction{
+		TargetAPIVersion: "v1",
+		TargetKind:       "Pod",
+		TargetNamespace:  "error-demo",
+		TargetName:       "error-demo-worker",
+		Operation:        "MCP_TOOL_RESOURCES_CREATE_OR_UPDATE",
+		PatchPayload:     `{"toolName":"resources_create_or_update","arguments":{"resource":"{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"error-demo-worker\",\"namespace\":\"error-demo\",\"uid\":\"abc\",\"resourceVersion\":\"123\"},\"spec\":{\"containers\":[{\"name\":\"worker\",\"command\":[\"sh\",\"-c\",\"echo ok\"]}]},\"status\":{\"phase\":\"Failed\"}}"}}`,
+	}
+
+	if err := eng.ExecuteApprovedAction(context.Background(), act); err != nil {
+		t.Fatalf("expected immutable pod update to delete and recreate cleanly, got err: %v", err)
+	}
+
+	wantTools := []string{"resources_create_or_update", "pods_delete", "resources_create_or_update"}
+	if len(mcpClient.calledTools) != len(wantTools) {
+		t.Fatalf("expected tool sequence %v, got %v", wantTools, mcpClient.calledTools)
+	}
+	for i, w := range wantTools {
+		if mcpClient.calledTools[i] != w {
+			t.Fatalf("step %d: expected tool %q, got %q", i, w, mcpClient.calledTools[i])
+		}
+	}
+
+	recreateManifest, _ := mcpClient.calledArgs[2]["resource"].(string)
+	if strings.Contains(recreateManifest, `"resourceVersion"`) || strings.Contains(recreateManifest, `"uid"`) || strings.Contains(recreateManifest, `"status"`) {
+		t.Fatalf("expected server-managed fields stripped from recreated Pod manifest, got: %s", recreateManifest)
 	}
 }

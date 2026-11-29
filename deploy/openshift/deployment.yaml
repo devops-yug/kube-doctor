@@ -17,7 +17,7 @@ metadata:
   name: kube-doctor-remediator
 rules:
   - apiGroups: [""]
-    resources: ["pods", "pods/log", "events", "nodes", "nodes/proxy", "namespaces", "resourcequotas"]
+    resources: ["pods", "pods/log", "events", "nodes", "nodes/proxy", "namespaces", "resourcequotas", "limitranges", "persistentvolumeclaims", "services", "configmaps", "serviceaccounts"]
     verbs: ["get", "list", "watch", "patch", "update", "create"]
   # Kubernetes 1.35+ GA In-Place Pod Vertical Scaling subresource
   - apiGroups: [""]

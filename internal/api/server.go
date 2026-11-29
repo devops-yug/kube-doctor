@@ -102,6 +102,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
 	s.mux.HandleFunc("/copilot/agent", s.handleCopilotExtension)
 	s.mux.HandleFunc("/v1/diagnostics/ingest", s.handleDiagnosticsIngest)
+	s.mux.HandleFunc("/v1/investigate/pod", s.handleInvestigatePod)
 	s.mux.HandleFunc("/v1/cluster/scan", s.handleClusterScan)
 	s.mux.HandleFunc("/v1/incidents", s.handleIncidentsList)
 	s.mux.HandleFunc("/v1/effectiveness", s.handleEffectivenessVerify)
@@ -128,9 +129,14 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if s.clusterWatcher != nil {
 		watcherStatus = s.clusterWatcher.Status()
 	}
+	var llmInfo any
+	if s.llmEngine != nil {
+		llmInfo = s.llmEngine.LLMProviderInfo()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":                 "healthy",
 		"model":                  llm.DefaultModelName,
+		"llm":                    llmInfo,
 		"supportedKubernetesMin": "1.35.0",
 		"supportedOpenShiftMin":  "4.22.0",
 		"watcher":                watcherStatus,
@@ -139,6 +145,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			"POST /v1/chat/completions",
 			"POST /copilot/agent",
 			"POST /mcp",
+			"POST /v1/investigate/pod",
 			"POST /v1/cluster/scan",
 			"GET  /v1/incidents",
 			"POST /v1/webhooks/alertmanager",
@@ -278,6 +285,81 @@ func (s *Server) handleDiagnosticsIngest(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, assessment)
 }
 
+// handleInvestigatePod investigates a Pod in Error status by fetching its container logs
+// and forwarding the event + logs to the LLM endpoint (Gemini with governed MCP facilitation,
+// or configured upstream LLM) for root cause analysis and approval-gated remediation.
+func (s *Server) handleInvestigatePod(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Namespace     string `json:"namespace"`
+		PodName       string `json:"podName"`
+		ContainerName string `json:"containerName,omitempty"`
+		Reason        string `json:"reason,omitempty"`
+		Message       string `json:"message,omitempty"`
+		ExitCode      int    `json:"exitCode,omitempty"`
+		PodLogs       string `json:"podLogs,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid request payload: %v", err)})
+		return
+	}
+	if strings.TrimSpace(req.PodName) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "podName is required"})
+		return
+	}
+	if strings.TrimSpace(req.Namespace) == "" {
+		req.Namespace = "default"
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		req.Reason = "Error"
+	}
+	if req.ExitCode == 0 {
+		req.ExitCode = 1
+	}
+
+	// On a live cluster, verify the target Pod actually exists before starting investigation
+	if s.k8sClient != nil && !s.k8sClient.IsSimulated() {
+		var livePod map[string]any
+		podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", req.Namespace, req.PodName)
+		if err := s.k8sClient.GetJSON(r.Context(), podPath, &livePod); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{
+				"error":     fmt.Sprintf("pod %s/%s not found in cluster: %v", req.Namespace, req.PodName, err),
+				"namespace": req.Namespace,
+				"podName":   req.PodName,
+			})
+			return
+		}
+	}
+
+	ev := types.DiagnosticEvent{
+		ID:            fmt.Sprintf("investigate:%s/%s:%d", req.Namespace, req.PodName, time.Now().UnixNano()),
+		Namespace:     req.Namespace,
+		PodName:       req.PodName,
+		ContainerName: req.ContainerName,
+		ExitCode:      req.ExitCode,
+		Reason:        req.Reason,
+		Message:       req.Message,
+		PodLogs:       req.PodLogs,
+		Timestamp:     time.Now().UTC(),
+	}
+
+	assessment, analysis, err := s.llmEngine.DiagnoseAndRemediateEvent(r.Context(), ev)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("pod error investigation failed: %v", err)})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"event":       ev,
+		"assessment":  assessment,
+		"analysis":    analysis,
+		"llmProvider": s.llmEngine.LLMProviderInfo(),
+	})
+}
+
 func (s *Server) handleApprovalsList(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -320,6 +402,9 @@ func (s *Server) handleApprovalAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "approvalId": approvalID})
 			return
 		}
+		if s.clusterWatcher != nil {
+			_ = s.clusterWatcher.VerifyRemediationEffectiveness(r.Context())
+		}
 		writeJSON(w, http.StatusOK, req)
 
 	case "reject":
@@ -327,6 +412,9 @@ func (s *Server) handleApprovalAction(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "approvalId": approvalID})
 			return
+		}
+		if s.clusterWatcher != nil {
+			_ = s.clusterWatcher.VerifyRemediationEffectiveness(r.Context())
 		}
 		writeJSON(w, http.StatusOK, req)
 
@@ -370,7 +458,7 @@ func (s *Server) handleClusterScan(w http.ResponseWriter, r *http.Request) {
 		"watcherStatus":    s.clusterWatcher.Status(),
 		"newlyRemediated":  records,
 		"allIncidents":     s.clusterWatcher.ListIncidents(),
-		"pendingApprovals": s.gitopsManager.ListApprovals(),
+		"pendingApprovals": s.gitopsManager.ListPendingApprovals(),
 	})
 }
 
@@ -410,7 +498,7 @@ func (s *Server) handleIncidentsList(w http.ResponseWriter, r *http.Request) {
 		"activeIncidents":   activeIncs,
 		"resolvedIncidents": resolvedIncs,
 		"incidents":         incidentsOut,
-		"pendingApprovals":  s.gitopsManager.ListApprovals(),
+		"pendingApprovals":  s.gitopsManager.ListPendingApprovals(),
 	})
 }
 

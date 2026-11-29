@@ -38,5 +38,13 @@
     "title": "Service EndpointSlices, OVN-Kubernetes NetworkPolicy, OpenShift Route 503, CoreDNS, and PDB Drain Blockers",
     "tags": ["service", "endpointslice", "networkpolicy", "ovn", "route", "503", "coredns", "dns", "pdb", "poddisruptionbudget", "imagepullbackoff", "imagedigestmirrorset"],
     "content": "Covers empty EndpointSlices (selector mismatch), OVN-Kubernetes / AdminNetworkPolicy traffic drops, OpenShift Route 503 targetPort reconciliation, OpenShift DNS Operator cache tuning, ImageDigestMirrorSet (config.openshift.io/v1) for ImagePullBackOff, and Kubernetes 1.35 PDB unhealthyPodEvictionPolicy=AlwaysAllow to unblock node drains."
+  },
+  {
+    "id": "k8s-1.35-pod-error-log-investigation",
+    "version": "Kubernetes >= 1.35 / OpenShift >= 4.22",
+    "category": "Pod Error Status Investigation & Governed MCP Facilitation",
+    "title": "Pod Error Status Log Collection and Governed LLM Investigation",
+    "tags": ["error", "poderror", "pod_error", "init:error", "failed", "logs", "pods_log", "gemini", "mcp", "approval"],
+    "content": "When a Pod enters Error, Init:Error, or Failed status with a non-zero exit code, kube-doctor captures container logs (current and previous) and Kubernetes events via containers/kubernetes-mcp-server (pods_log, pods_get, events_list) and forwards them to the configured LLM (Gemini or local Ollama). Read-only diagnostic MCP commands execute automatically; destructive or mutating commands (such as resources_delete on a PVC, pods_delete, pods_exec, or resources_create_or_update) are intercepted and staged as approval requests before execution."
   }
 ]

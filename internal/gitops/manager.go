@@ -138,7 +138,11 @@ func (m *Manager) CreateApprovalRequest(
 
 	ns := primaryAction.TargetNamespace
 	if ns == "" {
-		ns = "openshift-machine-api"
+		if issueType == types.IssueMachineMissing || strings.EqualFold(primaryAction.TargetKind, "MachineSet") {
+			ns = "openshift-machine-api"
+		} else {
+			ns = "kube-doctor-system"
+		}
 	}
 	filePath := primaryAction.GitOpsFilePath
 	if filePath == "" {
@@ -293,6 +297,19 @@ func (m *Manager) ListApprovals() []*types.ApprovalRequest {
 	return out
 }
 
+// ListPendingApprovals returns only approval requests whose status is PENDING.
+func (m *Manager) ListPendingApprovals() []*types.ApprovalRequest {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]*types.ApprovalRequest, 0)
+	for _, v := range m.approvals {
+		if strings.EqualFold(v.Status, "PENDING") {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func (m *Manager) findApprovalLocked(idOrRef string) (*types.ApprovalRequest, bool) {
 	if req, ok := m.approvals[idOrRef]; ok {
 		return req, true
@@ -342,6 +359,7 @@ func (m *Manager) ApproveAndExecute(ctx context.Context, id, approver string, ex
 	req.UpdatedAt = now
 	req.Action.Status = "EXECUTED"
 	req.Action.ExecutedAt = &now
+	req.CRDManifestYAML = updateCRDManifestYAMLStatus(req.CRDManifestYAML, true, "Executed", approver, now.Format(time.RFC3339))
 
 	for i := range req.FollowUpActions {
 		if executor == nil {
@@ -361,18 +379,23 @@ func (m *Manager) ApproveAndExecute(ctx context.Context, id, approver string, ex
 	m.mu.Unlock()
 
 	if m.k8sClient != nil && crdName != "" {
-		statusPatch, _ := json.Marshal(map[string]any{
+		specPatch, _ := json.Marshal(map[string]any{
 			"spec": map[string]any{
 				"approved": true,
 			},
+		})
+		_ = m.k8sClient.PatchGenericResource(ctx, "kubedoctor.io/v1alpha1", "RemediationRequest", ns, crdName, string(specPatch),
+			fmt.Sprintf("Mark RemediationRequest %s/%s spec.approved=true (approvedBy=%s)", ns, crdName, approver))
+
+		statusPatch, _ := json.Marshal(map[string]any{
 			"status": map[string]any{
 				"phase":      "Executed",
 				"approvedBy": approver,
 				"executedAt": now.Format(time.RFC3339),
 			},
 		})
-		_ = m.k8sClient.PatchGenericResource(ctx, "kubedoctor.io/v1alpha1", "RemediationRequest", ns, crdName, string(statusPatch),
-			fmt.Sprintf("Mark RemediationRequest %s/%s as Executed (approvedBy=%s)", ns, crdName, approver))
+		_ = m.k8sClient.PatchRemediationRequestStatus(ctx, ns, crdName, string(statusPatch),
+			fmt.Sprintf("Mark RemediationRequest %s/%s status.phase=Executed (approvedBy=%s)", ns, crdName, approver))
 	}
 
 	return req, nil
@@ -391,6 +414,7 @@ func (m *Manager) Reject(id, actor string) (*types.ApprovalRequest, error) {
 	req.ApprovedBy = actor
 	req.UpdatedAt = now
 	req.Action.Status = "REJECTED"
+	req.CRDManifestYAML = updateCRDManifestYAMLStatus(req.CRDManifestYAML, false, "Rejected", actor, "")
 	crdName := req.CRDName
 	ns := req.Namespace
 	m.mu.Unlock()
@@ -402,10 +426,30 @@ func (m *Manager) Reject(id, actor string) (*types.ApprovalRequest, error) {
 				"approvedBy": actor,
 			},
 		})
-		_ = m.k8sClient.PatchGenericResource(context.Background(), "kubedoctor.io/v1alpha1", "RemediationRequest", ns, crdName, string(statusPatch),
-			fmt.Sprintf("Mark RemediationRequest %s/%s as Rejected (actor=%s)", ns, crdName, actor))
+		_ = m.k8sClient.PatchRemediationRequestStatus(context.Background(), ns, crdName, string(statusPatch),
+			fmt.Sprintf("Mark RemediationRequest %s/%s status.phase=Rejected (actor=%s)", ns, crdName, actor))
 	}
 	return req, nil
+}
+
+func updateCRDManifestYAMLStatus(yamlStr string, approved bool, phase, actor, executedAt string) string {
+	if yamlStr == "" {
+		return ""
+	}
+	if approved {
+		yamlStr = strings.Replace(yamlStr, "  approved: false\n", "  approved: true\n", 1)
+	}
+	statusBlock := fmt.Sprintf("status:\n  phase: %s\n", phase)
+	if actor != "" {
+		statusBlock += fmt.Sprintf("  approvedBy: %q\n", actor)
+	}
+	if executedAt != "" {
+		statusBlock += fmt.Sprintf("  executedAt: %q\n", executedAt)
+	}
+	if idx := strings.LastIndex(yamlStr, "status:\n"); idx >= 0 {
+		return yamlStr[:idx] + statusBlock
+	}
+	return yamlStr + statusBlock
 }
 
 func sanitizeName(s string) string {

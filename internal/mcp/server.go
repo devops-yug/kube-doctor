@@ -352,10 +352,10 @@ func (s *Server) handleToolCall(ctx context.Context, rawParams json.RawMessage) 
 			return nil, err
 		}
 		payload := map[string]any{
-			"watcherStatus":   s.clusterWatcher.Status(),
-			"newlyRemediated": records,
-			"allIncidents":    s.clusterWatcher.ListIncidents(),
-			"pendingApprovals": s.gitopsManager.ListApprovals(),
+			"watcherStatus":    s.clusterWatcher.Status(),
+			"newlyRemediated":  records,
+			"allIncidents":     s.clusterWatcher.ListIncidents(),
+			"pendingApprovals": s.gitopsManager.ListPendingApprovals(),
 		}
 		outBytes, _ := json.MarshalIndent(payload, "", "  ")
 		return map[string]any{
@@ -400,7 +400,7 @@ func (s *Server) handleToolCall(ctx context.Context, rawParams json.RawMessage) 
 			"activeIncidents":   activeIncs,
 			"resolvedIncidents": resolvedIncs,
 			"incidents":         incidentsOut,
-			"pendingApprovals":  s.gitopsManager.ListApprovals(),
+			"pendingApprovals":  s.gitopsManager.ListPendingApprovals(),
 		}
 		outBytes, _ := json.MarshalIndent(payload, "", "  ")
 		return map[string]any{
@@ -561,7 +561,7 @@ func (s *Server) handleToolCall(ctx context.Context, rawParams json.RawMessage) 
 				"kubeDoctorWatcherStatus":     s.clusterWatcher.Status(),
 				"kubeDoctorActiveIncidents":   s.clusterWatcher.ListActiveIncidents(),
 				"kubeDoctorResolvedIncidents": s.clusterWatcher.ListResolvedIncidents(),
-				"pendingApprovals":            s.gitopsManager.ListApprovals(),
+				"pendingApprovals":            s.gitopsManager.ListPendingApprovals(),
 			}
 			if sumBytes, mErr := json.MarshalIndent(summary, "", "  "); mErr == nil {
 				resText = "# kube-doctor Active Incidents & Autonomous Remediation Summary:\n" + string(sumBytes) + "\n\n" + resText

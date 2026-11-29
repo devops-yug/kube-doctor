@@ -1,0 +1,97 @@
+# Live Pod Error Status Investigation & Governed Gemini MCP Facilitator Demo
+#
+# What this manifest creates:
+# 1. Namespace `error-demo`
+# 2. ConfigMap `worker-config` (with an intentionally misconfigured DB_HOST & bad lock state)
+# 3. PersistentVolumeClaim `worker-data-pvc` mounted by the pod
+# 4. Pod `error-demo-worker` (restartPolicy: Never) that logs actionable failure diagnostics
+#    and exits with ExitCode 1, entering `STATUS: Error` (Phase: Failed).
+#
+# How kube-doctor handles it:
+# - The autonomous watcher (15s loop) or `POST /v1/investigate/pod` detects `error-demo/error-demo-worker`
+#   in `Error` status, captures its container logs, and sends them to Gemini (or configured LLM).
+# - Gemini can invoke read-only MCP tools (`pods_get`, `pods_log`, `events_list`, `resources_get` on
+#   ConfigMap/PVC) which kube-doctor executes automatically.
+# - If Gemini proposes a destructive/mutating command (e.g. `resources_delete` on `worker-data-pvc`,
+#   `pods_delete`, or `resources_create_or_update`), kube-doctor intercepts it, does NOT execute it,
+#   and stages an ApprovalRequest (`GET /v1/approvals`, approve via `POST /v1/approvals/{id}/approve`).
+#
+# Usage:
+#   kubectl apply -f deploy/examples/live-pod-error-demo.yaml
+#   kubectl -n error-demo get pods
+#   curl -s -X POST http://localhost:8080/v1/investigate/pod \
+#     -H "Content-Type: application/json" \
+#     -d '{"namespace":"error-demo","podName":"error-demo-worker"}' | jq
+#
+# Cleanup:
+#   kubectl delete -f deploy/examples/live-pod-error-demo.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: error-demo
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: worker-config
+  namespace: error-demo
+data:
+  APP_ENV: "staging"
+  DB_HOST: "postgres-missing.error-demo.svc.cluster.local"
+  DB_PORT: "5432"
+  DATA_DIR: "/data"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: worker-data-pvc
+  namespace: error-demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: error-demo-worker
+  namespace: error-demo
+  labels:
+    app: error-demo-worker
+spec:
+  restartPolicy: Never
+  containers:
+    - name: worker
+      image: busybox:1.36
+      envFrom:
+        - configMapRef:
+            name: worker-config
+      command:
+        - sh
+        - -c
+        - |
+          echo "[INFO] Starting error-demo-worker (env=${APP_ENV})..."
+          echo "[INFO] Mounted PersistentVolumeClaim worker-data-pvc at ${DATA_DIR}"
+          echo "corrupted-wal-header" > "${DATA_DIR}/wal.state"
+          echo "[WARN] Checking database endpoint ${DB_HOST}:${DB_PORT}..."
+          echo "[ERROR] dial tcp: lookup ${DB_HOST}: no such host (ConfigMap worker-config has invalid DB_HOST)"
+          echo "[ERROR] Detected corrupted WAL state file ${DATA_DIR}/wal.state on PVC worker-data-pvc"
+          echo "[FATAL] Cannot initialize worker state cleanly. Exiting with code 1."
+          exit 1
+      volumeMounts:
+        - name: data
+          mountPath: /data
+      resources:
+        requests:
+          cpu: "50m"
+          memory: "32Mi"
+        limits:
+          cpu: "200m"
+          memory: "64Mi"
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: worker-data-pvc

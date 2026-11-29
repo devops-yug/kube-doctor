@@ -189,9 +189,17 @@ func TestMCPServerAndK8sMCPClient(t *testing.T) {
 		t.Fatalf("expected live-sidecar-ok, got %q (%v)", out, err)
 	}
 
-	// Test parseMCPToolResponse error & raw branches
+	// Test parseMCPToolResponse error, multi-event SSE notifications, isError, & raw branches
 	if _, err := parseMCPToolResponse([]byte(`{"error":{"code":-32000,"message":"boom"}}`)); err == nil {
 		t.Fatal("expected MCP tool error")
+	}
+	multiSSE := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"Resource not found\",\"level\":\"info\"}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"pods \\\"worker-0\\\" not found\"}]}}\n\n"
+	if _, err := parseMCPToolResponse([]byte(multiSSE)); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected multi-event SSE isError to return error, got: %v", err)
+	}
+	multiSSEOK := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"fetching logs\",\"level\":\"info\"}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"actual pod logs\"}]}}\n\n"
+	if got, err := parseMCPToolResponse([]byte(multiSSEOK)); err != nil || got != "actual pod logs" {
+		t.Fatalf("expected multi-event SSE to skip notification and return actual pod logs, got %q (%v)", got, err)
 	}
 	if rawOut, err := parseMCPToolResponse([]byte(`not-json`)); err != nil || rawOut != "not-json" {
 		t.Fatalf("expected raw fallback, got %q (%v)", rawOut, err)

@@ -15,7 +15,7 @@ metadata:
   name: kube-doctor-remediator
 rules:
   - apiGroups: [""]
-    resources: ["pods", "pods/log", "events", "nodes", "nodes/proxy", "namespaces", "resourcequotas", "limitranges", "persistentvolumeclaims", "services"]
+    resources: ["pods", "pods/log", "events", "nodes", "nodes/proxy", "namespaces", "resourcequotas", "limitranges", "persistentvolumeclaims", "services", "configmaps", "serviceaccounts"]
     verbs: ["get", "list", "watch", "patch", "update", "create", "delete"]
   - apiGroups: [""]
     resources: ["pods/resize"]

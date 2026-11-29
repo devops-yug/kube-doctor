@@ -394,6 +394,36 @@ func (w *Watcher) evaluateSingleIncidentEffectiveness(ctx context.Context, ev ty
 	}
 
 	if assessment != nil && len(assessment.PlannedActions) > 0 {
+		// Propagate latest approval execution status (including follow-up actions) from GitOpsManager into the incident's PlannedActions
+		if w.remediationEngine != nil && w.remediationEngine.GitOpsManager() != nil {
+			gm := w.remediationEngine.GitOpsManager()
+			followUpStatus := map[string]types.RemediationAction{}
+			for i := range assessment.PlannedActions {
+				if id := assessment.PlannedActions[i].ApprovalID; id != "" {
+					if appr, ok := gm.GetApproval(id); ok && appr != nil {
+						switch appr.Status {
+						case "APPROVED":
+							assessment.PlannedActions[i].Status = appr.Action.Status
+							assessment.PlannedActions[i].ExecutedAt = appr.Action.ExecutedAt
+							for _, fu := range appr.FollowUpActions {
+								if fu.ActionID != "" {
+									followUpStatus[fu.ActionID] = fu
+								}
+							}
+						case "REJECTED":
+							assessment.PlannedActions[i].Status = "REJECTED"
+						}
+					}
+				}
+			}
+			for i := range assessment.PlannedActions {
+				if fu, ok := followUpStatus[assessment.PlannedActions[i].ActionID]; ok {
+					assessment.PlannedActions[i].Status = fu.Status
+					assessment.PlannedActions[i].ExecutedAt = fu.ExecutedAt
+				}
+			}
+		}
+
 		act := assessment.PlannedActions[0]
 		targetRes = fmt.Sprintf("%s/%s", act.TargetKind, act.TargetName)
 		if act.Status == "PENDING_APPROVAL" {
@@ -454,6 +484,26 @@ func (w *Watcher) evaluateSingleIncidentEffectiveness(ctx context.Context, ev ty
 				restarts += cs.RestartCount
 			}
 			statusNotes = append(statusNotes, fmt.Sprintf("Pod %s/%s phase=%s ready=%v restarts=%d", ns, ev.PodName, pod.Status.Phase, podReady, restarts))
+		}
+	} else if (strings.EqualFold(ev.OwnerKind, "Deployment") || strings.EqualFold(ev.OwnerKind, "StatefulSet")) && ev.OwnerName != "" {
+		plural := "deployments"
+		if strings.EqualFold(ev.OwnerKind, "StatefulSet") {
+			plural = "statefulsets"
+		}
+		var wl struct {
+			Spec struct {
+				Replicas int `json:"replicas"`
+			} `json:"spec"`
+			Status struct {
+				ReadyReplicas int `json:"readyReplicas"`
+			} `json:"status"`
+		}
+		wlPath := fmt.Sprintf("/apis/apps/v1/namespaces/%s/%s/%s", ns, plural, ev.OwnerName)
+		if err := w.k8sClient.GetJSON(ctx, wlPath, &wl); err == nil {
+			if wl.Spec.Replicas > 0 && wl.Status.ReadyReplicas < wl.Spec.Replicas {
+				podReady = false
+			}
+			statusNotes = append(statusNotes, fmt.Sprintf("%s %s/%s readyReplicas=%d/%d", ev.OwnerKind, ns, ev.OwnerName, wl.Status.ReadyReplicas, wl.Spec.Replicas))
 		}
 	}
 
@@ -563,6 +613,9 @@ func mapAlertToDiagnosticEvent(alert AlertmanagerAlert) types.DiagnosticEvent {
 		exitCode = 137
 	} else if strings.Contains(alertLower, "crashloop") {
 		reason = "CrashLoopBackOff"
+	} else if strings.Contains(alertLower, "poderror") || strings.Contains(alertLower, "podfailed") || strings.EqualFold(reason, "Error") {
+		reason = "Error"
+		exitCode = 1
 	} else if strings.Contains(alertLower, "quota") {
 		reason = "ResourceQuotaExceeded"
 	} else if strings.Contains(alertLower, "nodenotready") || strings.Contains(alertLower, "nodeunreachable") {

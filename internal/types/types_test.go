@@ -4,8 +4,8 @@ import "testing"
 
 func TestAllIssueTypes(t *testing.T) {
 	issues := AllIssueTypes()
-	if len(issues) != 27 {
-		t.Fatalf("expected 27 issue types, got %d", len(issues))
+	if len(issues) != 28 {
+		t.Fatalf("expected 28 issue types, got %d", len(issues))
 	}
 	seen := make(map[IssueType]bool)
 	for _, it := range issues {

@@ -258,8 +258,12 @@ func TestGitOpsManagerApprovalsAndOAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.Reject(req2.ID, "sec-admin"); err != nil {
+	rejReq, err := mgr.Reject(req2.ID, "sec-admin")
+	if err != nil {
 		t.Fatalf("Reject failed: %v", err)
+	}
+	if !strings.Contains(rejReq.CRDManifestYAML, "phase: Rejected") {
+		t.Fatalf("expected rejected CRDManifestYAML to contain phase: Rejected, got:\n%s", rejReq.CRDManifestYAML)
 	}
 	if _, err := mgr.Reject("unknown-id", "sec-admin"); err == nil {
 		t.Fatal("expected error rejecting unknown ID")
@@ -275,8 +279,25 @@ func TestGitOpsManagerApprovalsAndOAuth(t *testing.T) {
 		},
 	}
 	glBytes, _ := json.Marshal(glWebhook)
-	if _, err := mgr.HandleSCMWebhook(context.Background(), "gitlab", glBytes, nil); err != nil {
+	approvedReq3, err := mgr.HandleSCMWebhook(context.Background(), "gitlab", glBytes, nil)
+	if err != nil {
 		t.Fatalf("HandleSCMWebhook gitlab failed: %v", err)
+	}
+	if !strings.Contains(approvedReq3.CRDManifestYAML, "approved: true") || !strings.Contains(approvedReq3.CRDManifestYAML, "phase: Executed") {
+		t.Fatalf("expected approved CRDManifestYAML to contain approved: true and phase: Executed, got:\n%s", approvedReq3.CRDManifestYAML)
+	}
+	if len(mgr.ListApprovals()) != 3 {
+		t.Fatalf("expected 3 total approvals, got %d", len(mgr.ListApprovals()))
+	}
+	if pending := mgr.ListPendingApprovals(); len(pending) != 0 {
+		t.Fatalf("expected 0 pending approvals after all approved/rejected, got %+v", pending)
+	}
+	req4, err := mgr.CreateApprovalRequest(context.Background(), types.IssueMachineMissing, types.CriticalityP0Critical, types.SeveritySev1, "pending-test", types.RemediationAction{TargetKind: "MachineSet", TargetName: "w2"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending := mgr.ListPendingApprovals(); len(pending) != 1 || pending[0].ID != req4.ID {
+		t.Fatalf("expected only 1 pending approval (%s), got %+v", req4.ID, pending)
 	}
 	if _, err := mgr.HandleSCMWebhook(context.Background(), "gitlab", []byte(`{"object_attributes":{"state":"opened"}}`), nil); err == nil {
 		t.Fatal("expected error for unmerged MR webhook")

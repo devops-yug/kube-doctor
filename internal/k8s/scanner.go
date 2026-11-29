@@ -38,10 +38,11 @@ type k8sPodItem struct {
 		} `json:"containers"`
 	} `json:"spec"`
 	Status struct {
-		Phase             string               `json:"phase"`
-		Reason            string               `json:"reason"`
-		Message           string               `json:"message"`
-		ContainerStatuses []k8sContainerStatus `json:"containerStatuses"`
+		Phase                 string               `json:"phase"`
+		Reason                string               `json:"reason"`
+		Message               string               `json:"message"`
+		InitContainerStatuses []k8sContainerStatus `json:"initContainerStatuses"`
+		ContainerStatuses     []k8sContainerStatus `json:"containerStatuses"`
 	} `json:"status"`
 }
 
@@ -180,7 +181,7 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 	if err := c.GetJSON(ctx, "/api/v1/pods", &podList); err == nil {
 		for _, pod := range podList.Items {
 			ns := pod.Metadata.Namespace
-			if isSystemNamespace(ns) {
+			if isSystemNamespace(ns) || pod.Metadata.DeletionTimestamp != "" {
 				continue
 			}
 
@@ -203,6 +204,35 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 				c.populateOwnershipChainAndQuota(ctx, ns, &ev)
 				events = append(events, ev)
 				continue
+			}
+
+			podEventEmitted := false
+
+			// Check InitContainerStatuses for Init:Error
+			for _, ics := range pod.Status.InitContainerStatuses {
+				if ics.State.Terminated != nil && ics.State.Terminated.ExitCode != 0 {
+					ownerKind, ownerName := c.resolveOwner(ctx, ns, pod.Metadata.OwnerReferences, pod.Metadata.Name)
+					podLogs := c.fetchPodLogsBestEffort(ctx, ns, pod.Metadata.Name, ics.Name)
+					ev := types.DiagnosticEvent{
+						ID:             fmt.Sprintf("init-error:%s/%s/%s:%d", ns, pod.Metadata.Name, ics.Name, ics.RestartCount),
+						ClusterVersion: clusterVer,
+						Namespace:      ns,
+						PodName:        pod.Metadata.Name,
+						ContainerName:  ics.Name,
+						OwnerKind:      ownerKind,
+						OwnerName:      ownerName,
+						NodeName:       pod.Spec.NodeName,
+						ExitCode:       ics.State.Terminated.ExitCode,
+						Reason:         "Init:Error",
+						Message:        ics.State.Terminated.Message,
+						PodLogs:        podLogs,
+						Labels:         pod.Metadata.Labels,
+						Timestamp:      time.Now().UTC(),
+					}
+					c.populateOwnershipChainAndQuota(ctx, ns, &ev)
+					events = append(events, ev)
+					podEventEmitted = true
+				}
 			}
 
 			for _, cs := range pod.Status.ContainerStatuses {
@@ -259,8 +289,15 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 
 				if isOOM {
 					// Check live workload template limit in case the workload was already patched
+					podLimMiB := ParseMemoryMiB(curLim)
 					workloadLim, workloadReq := c.getWorkloadMemory(ctx, ns, ownerKind, ownerName, cs.Name)
 					if workloadLim != "" {
+						// If the workload template already has a higher memory limit than this pod's spec,
+						// the remediation was already applied and the pod is awaiting rollout/replacement.
+						if podLimMiB > 0 && ParseMemoryMiB(workloadLim) > podLimMiB {
+							podEventEmitted = true
+							continue
+						}
 						curLim = workloadLim
 					}
 					if workloadReq != "" {
@@ -288,6 +325,7 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 					// Recompute ID in case ownership chain promoted OwnerKind/OwnerName to a parent Custom Resource (e.g. Cluster/pg-cluster)
 					ev.ID = fmt.Sprintf("oom:%s/%s/%s:%s", ns, ev.OwnerKind, ev.OwnerName, ev.CurrentMemoryLim)
 					events = append(events, ev)
+					podEventEmitted = true
 					continue
 				}
 
@@ -311,6 +349,7 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 						}
 						c.populateOwnershipChainAndQuota(ctx, ns, &ev)
 						events = append(events, ev)
+						podEventEmitted = true
 
 					case "CrashLoopBackOff", "RunContainerError", "CreateContainerError", "CreateContainerConfigError", "ContainerCannotRun", "StartError":
 						ev := types.DiagnosticEvent{
@@ -330,12 +369,14 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 						}
 						c.populateOwnershipChainAndQuota(ctx, ns, &ev)
 						events = append(events, ev)
+						podEventEmitted = true
 					}
 				} else if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
 					tReason := cs.State.Terminated.Reason
 					if tReason == "" {
 						tReason = "Error"
 					}
+					podLogs := c.fetchPodLogsBestEffort(ctx, ns, pod.Metadata.Name, cs.Name)
 					ev := types.DiagnosticEvent{
 						ID:               fmt.Sprintf("terminated:%s/%s/%s:%d", ns, ownerKind, ownerName, cs.RestartCount),
 						ClusterVersion:   clusterVer,
@@ -344,9 +385,11 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 						ContainerName:    cs.Name,
 						OwnerKind:        ownerKind,
 						OwnerName:        ownerName,
+						NodeName:         pod.Spec.NodeName,
 						ExitCode:         cs.State.Terminated.ExitCode,
 						Reason:           tReason,
 						Message:          cs.State.Terminated.Message,
+						PodLogs:          podLogs,
 						CurrentMemoryLim: curLim,
 						CurrentMemoryReq: curReq,
 						Labels:           pod.Metadata.Labels,
@@ -354,7 +397,40 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 					}
 					c.populateOwnershipChainAndQuota(ctx, ns, &ev)
 					events = append(events, ev)
+					podEventEmitted = true
 				}
+			}
+
+			// Catch-all for Pods in Phase=Failed (e.g. Error status without containerStatuses populated)
+			if !podEventEmitted && strings.EqualFold(pod.Status.Phase, "Failed") {
+				ownerKind, ownerName := c.resolveOwner(ctx, ns, pod.Metadata.OwnerReferences, pod.Metadata.Name)
+				ctrName := ""
+				if len(pod.Spec.Containers) > 0 {
+					ctrName = pod.Spec.Containers[0].Name
+				}
+				reason := pod.Status.Reason
+				if reason == "" {
+					reason = "Error"
+				}
+				podLogs := c.fetchPodLogsBestEffort(ctx, ns, pod.Metadata.Name, ctrName)
+				ev := types.DiagnosticEvent{
+					ID:             fmt.Sprintf("pod-failed:%s/%s", ns, pod.Metadata.Name),
+					ClusterVersion: clusterVer,
+					Namespace:      ns,
+					PodName:        pod.Metadata.Name,
+					ContainerName:  ctrName,
+					OwnerKind:      ownerKind,
+					OwnerName:      ownerName,
+					NodeName:       pod.Spec.NodeName,
+					ExitCode:       1,
+					Reason:         reason,
+					Message:        pod.Status.Message,
+					PodLogs:        podLogs,
+					Labels:         pod.Metadata.Labels,
+					Timestamp:      time.Now().UTC(),
+				}
+				c.populateOwnershipChainAndQuota(ctx, ns, &ev)
+				events = append(events, ev)
 			}
 		}
 	}
@@ -400,7 +476,72 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 		}
 	}
 
-	// 4. Scan Operator Custom Resources (e.g. CloudNativePG Cluster.postgresql.cnpg.io, NooBaa/ODF CRs)
+	// 4. Scan ReplicaSets for ReplicaFailure (e.g. missing ServiceAccount, quota/admission rejection where no Pod exists)
+	var rsList struct {
+		Items []struct {
+			Metadata struct {
+				Name            string            `json:"name"`
+				Namespace       string            `json:"namespace"`
+				Labels          map[string]string `json:"labels"`
+				OwnerReferences []k8sOwnerRef     `json:"ownerReferences"`
+			} `json:"metadata"`
+			Spec struct {
+				Replicas int `json:"replicas"`
+			} `json:"spec"`
+			Status struct {
+				Replicas      int `json:"replicas"`
+				ReadyReplicas int `json:"readyReplicas"`
+				Conditions    []struct {
+					Type    string `json:"type"`
+					Status  string `json:"status"`
+					Reason  string `json:"reason"`
+					Message string `json:"message"`
+				} `json:"conditions"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := c.GetJSON(ctx, "/apis/apps/v1/replicasets", &rsList); err == nil {
+		for _, rs := range rsList.Items {
+			ns := rs.Metadata.Namespace
+			if isSystemNamespace(ns) || rs.Spec.Replicas == 0 {
+				continue
+			}
+			for _, cond := range rs.Status.Conditions {
+				if cond.Type == "ReplicaFailure" && strings.EqualFold(cond.Status, "True") {
+					ownerKind := "ReplicaSet"
+					ownerName := rs.Metadata.Name
+					ownerAPIVersion := "apps/v1"
+					for _, ref := range rs.Metadata.OwnerReferences {
+						if ref.Kind == "Deployment" && ref.Name != "" {
+							ownerKind = "Deployment"
+							ownerName = ref.Name
+							break
+						}
+					}
+					reason := cond.Reason
+					if reason == "" {
+						reason = "FailedCreate"
+					}
+					ev := types.DiagnosticEvent{
+						ID:              fmt.Sprintf("rs-failure:%s/%s/%s:%s", ns, ownerKind, ownerName, reason),
+						ClusterVersion:  clusterVer,
+						Namespace:       ns,
+						OwnerAPIVersion: ownerAPIVersion,
+						OwnerKind:       ownerKind,
+						OwnerName:       ownerName,
+						Reason:          reason,
+						Message:         cond.Message,
+						Labels:          rs.Metadata.Labels,
+						Timestamp:       time.Now().UTC(),
+					}
+					c.populateOwnershipChainAndQuota(ctx, ns, &ev)
+					events = append(events, ev)
+				}
+			}
+		}
+	}
+
+	// 5. Scan Operator Custom Resources (e.g. CloudNativePG Cluster.postgresql.cnpg.io, NooBaa/ODF CRs)
 	events = append(events, c.scanOperatorCustomResources(ctx, clusterVer)...)
 
 	return events, nil
@@ -586,7 +727,24 @@ func (c *Client) EnrichDiagnosticEvent(ctx context.Context, ev *types.Diagnostic
 		}
 	}
 
+	if ev.PodName != "" && ev.PodLogs == "" {
+		ev.PodLogs = c.fetchPodLogsBestEffort(ctx, ev.Namespace, ev.PodName, ev.ContainerName)
+	}
+
 	c.populateOwnershipChainAndQuota(ctx, ev.Namespace, ev)
+}
+
+func (c *Client) fetchPodLogsBestEffort(ctx context.Context, namespace, podName, containerName string) string {
+	if c.simulate || podName == "" {
+		return ""
+	}
+	if logs, err := c.GetPodLogs(ctx, namespace, podName, containerName, false, 150); err == nil && strings.TrimSpace(logs) != "" {
+		return strings.TrimSpace(logs)
+	}
+	if logs, err := c.GetPodLogs(ctx, namespace, podName, containerName, true, 150); err == nil && strings.TrimSpace(logs) != "" {
+		return strings.TrimSpace(logs)
+	}
+	return ""
 }
 
 func (c *Client) populateOwnershipChainAndQuota(ctx context.Context, namespace string, ev *types.DiagnosticEvent) {
@@ -675,10 +833,7 @@ func (c *Client) resolveOwner(ctx context.Context, namespace string, refs []k8sO
 			}
 		}
 	}
-	if idx := strings.LastIndex(podName, "-"); idx > 0 {
-		return "StatefulSet", podName[:idx]
-	}
-	return "StatefulSet", podName
+	return "Pod", podName
 }
 
 func (c *Client) getWorkloadMemory(ctx context.Context, namespace, ownerKind, ownerName, containerName string) (string, string) {

@@ -37,6 +37,7 @@ type IssueType string
 const (
 	// 1. Pod & Workload Lifecycle Issues
 	IssuePodOOMKilled            IssueType = "POD_OOM_KILLED"
+	IssuePodError                IssueType = "POD_ERROR"
 	IssueCrashLoopBackOff        IssueType = "POD_CRASH_LOOP_BACKOFF"
 	IssueImagePullBackOff        IssueType = "IMAGE_PULL_BACKOFF"
 	IssueSidecarContainerFailure IssueType = "SIDECAR_CONTAINER_FAILURE"
@@ -79,6 +80,7 @@ const (
 func AllIssueTypes() []IssueType {
 	return []IssueType{
 		IssuePodOOMKilled,
+		IssuePodError,
 		IssueCrashLoopBackOff,
 		IssueImagePullBackOff,
 		IssueSidecarContainerFailure,
@@ -163,8 +165,9 @@ type DiagnosticEvent struct {
 	ClusterOperator   string            `json:"clusterOperator,omitempty"`
 	MachineConfigPool string            `json:"machineConfigPool,omitempty"`
 	ExitCode          int               `json:"exitCode,omitempty"`
-	Reason            string            `json:"reason"` // e.g., "OOMKilled", "CrashLoopBackOff", "ImagePullBackOff", "NodeNotReady"
+	Reason            string            `json:"reason"` // e.g., "OOMKilled", "Error", "CrashLoopBackOff", "ImagePullBackOff", "NodeNotReady"
 	Message           string            `json:"message"`
+	PodLogs           string            `json:"podLogs,omitempty"` // captured container logs for Error/CrashLoop/OOM investigation
 	CurrentMemoryLim  string            `json:"currentMemoryLimit,omitempty"`   // e.g., "512Mi"
 	CurrentMemoryReq  string            `json:"currentMemoryRequest,omitempty"` // e.g., "256Mi"
 	CurrentStorage    string            `json:"currentStorage,omitempty"`       // e.g., "20Gi"
@@ -207,9 +210,24 @@ type TriageAssessment struct {
 	RootCauseAnalysis  string               `json:"rootCauseAnalysis"`
 	K8s135FeaturesUsed []string             `json:"k8s135FeaturesUsed,omitempty"`
 	OCP422FeaturesUsed []string             `json:"ocp422FeaturesUsed,omitempty"`
-	PlannedActions     []RemediationAction  `json:"plannedActions"`
-	Effectiveness      *EffectivenessReport `json:"effectiveness,omitempty"`
-	ExternalInfoNeeded []ExternalInfoQuery  `json:"externalInfoNeeded,omitempty"`
+	PlannedActions     []RemediationAction   `json:"plannedActions"`
+	Effectiveness      *EffectivenessReport  `json:"effectiveness,omitempty"`
+	ExternalInfoNeeded []ExternalInfoQuery   `json:"externalInfoNeeded,omitempty"`
+	MCPCommandTrace    []MCPCommandExecution `json:"mcpCommandTrace,omitempty"`
+}
+
+// MCPCommandExecution records a single MCP tool/command requested by an LLM (e.g. Gemini),
+// how kube-doctor assessed its risk/governance policy, and whether it was executed or gated for approval.
+type MCPCommandExecution struct {
+	Timestamp     time.Time      `json:"timestamp"`
+	ToolName      string         `json:"toolName"`
+	Arguments     map[string]any `json:"arguments,omitempty"`
+	RiskLevel     string         `json:"riskLevel"` // "READ_ONLY", "LOW_RISK_MUTATION", "HIGH_RISK_MUTATION", "DESTRUCTIVE"
+	Policy        ActionPolicy   `json:"policy"`    // "AUTO_REMEDIATE" or "APPROVAL_REQUIRED"
+	Reason        string         `json:"reason"`
+	Executed      bool           `json:"executed"`
+	ApprovalID    string         `json:"approvalId,omitempty"`
+	OutputPreview string         `json:"outputPreview,omitempty"`
 }
 
 // ExternalInfoQuery represents a request from kube-doctor LLM back to the calling

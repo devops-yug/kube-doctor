@@ -16,6 +16,7 @@ import (
 // K8sMCPExecutor defines the interface for invoking tools on
 // https://github.com/containers/kubernetes-mcp-server
 type K8sMCPExecutor interface {
+	CallTool(ctx context.Context, toolName string, arguments map[string]any) (string, error)
 	GetPod(ctx context.Context, namespace, name string) (string, error)
 	GetPodLogs(ctx context.Context, namespace, name, container string, previous bool, tail int) (string, error)
 	GetNodeStatsSummary(ctx context.Context, nodeName string) (string, error)
@@ -52,6 +53,11 @@ func NewEngine(k8sClient *k8s.Client, gitopsManager *gitops.Manager, k8sMCP ...K
 // AdapterRegistry returns the engine's OperatorAdapter registry.
 func (e *Engine) AdapterRegistry() *adapters.Registry {
 	return e.adapterRegistry
+}
+
+// GitOpsManager returns the engine's GitOps & RemediationRequest approval manager.
+func (e *Engine) GitOpsManager() *gitops.Manager {
+	return e.gitopsManager
 }
 
 // EvaluateAndAct analyzes a DiagnosticEvent across all 26 Kubernetes 1.35+ / OpenShift 4.22+
@@ -227,6 +233,10 @@ func (e *Engine) EvaluateAndAct(ctx context.Context, ev types.DiagnosticEvent) (
 
 	// 13. PVC Provisioning Pending (StorageClass / WaitForFirstConsumer / CSI)
 	case strings.Contains(reasonLower, "provisioningfailed") || strings.Contains(reasonLower, "unbound immediate persistentvolumeclaims") || strings.Contains(reasonLower, "storageclass"):
+		targetSC := "gp3-csi"
+		if e.k8sClient != nil {
+			targetSC = e.k8sClient.GetDefaultStorageClass(ctx)
+		}
 		return e.handleScenarioAction(ctx, ev,
 			types.IssuePVCBindingPending,
 			types.CriticalityP1High,
@@ -234,8 +244,8 @@ func (e *Engine) EvaluateAndAct(ctx context.Context, ev types.DiagnosticEvent) (
 			types.PolicyApprovalRequired,
 			"v1", "PersistentVolumeClaim", ev.Namespace, defaultStr(ev.PVCName, "data-stateful-0"),
 			"RECONCILE_PVC_STORAGECLASS",
-			map[string]any{"spec": map[string]any{"storageClassName": "gp3-csi"}},
-			"PersistentVolumeClaim stuck in Pending due to missing/deprecated StorageClass or CSI provisioner stall; staged RemediationRequest CRD & GitOps PR to bind to gp3-csi.",
+			map[string]any{"spec": map[string]any{"storageClassName": targetSC}},
+			fmt.Sprintf("PersistentVolumeClaim stuck in Pending due to missing/deprecated StorageClass or CSI provisioner stall; staged RemediationRequest CRD & GitOps PR to bind to %s.", targetSC),
 			[]string{"Kubernetes 1.35 VolumeAttributesClass dynamic IOPS/throughput modification"},
 			[]string{"OpenShift 4.22 Data Foundation (ODF) / CSI StorageClass reconciliation"},
 		)
@@ -320,7 +330,9 @@ func (e *Engine) EvaluateAndAct(ctx context.Context, ev types.DiagnosticEvent) (
 		)
 
 	// 20. Node NotReady (Kubelet / PLEG / cgroup v2 PSI Stall)
-	case ev.NodeName != "" || strings.Contains(reasonLower, "nodenotready") || strings.Contains(reasonLower, "pleg") || strings.Contains(reasonLower, "kubelet"):
+	// Only treat a populated NodeName alone as NODE_NOT_READY when this is a node-level event (no PodName),
+	// since pod events from the cluster scanner also record pod.Spec.NodeName.
+	case (ev.NodeName != "" && ev.PodName == "") || strings.Contains(reasonLower, "nodenotready") || strings.Contains(reasonLower, "pleg") || strings.Contains(reasonLower, "kubelet"):
 		return e.handleNodeNotReady(ctx, ev)
 
 	// 21. OpenShift 4.22+ ClusterOperator Degraded
@@ -383,7 +395,22 @@ func (e *Engine) EvaluateAndAct(ctx context.Context, ev types.DiagnosticEvent) (
 			[]string{"OpenShift 4.22 cluster-kube-apiserver-operator & machine-approver CSR validation"},
 		)
 
-	// 25. RBAC Forbidden / OpenShift SecurityContextConstraints (SCC) Rejection
+	// 25. Missing ServiceAccount or RBAC Forbidden / OpenShift SecurityContextConstraints (SCC) Rejection
+	case strings.Contains(reasonLower, "serviceaccount") && strings.Contains(reasonLower, "not found"):
+		saName := extractMissingServiceAccountName(ev.Message)
+		return e.handleScenarioAction(ctx, ev,
+			types.IssueRBACPermissionDenied,
+			types.CriticalityP1High,
+			types.SeveritySev2,
+			types.PolicyApprovalRequired,
+			"v1", "ServiceAccount", ev.Namespace, defaultStr(saName, "default"),
+			"CREATE_MISSING_SERVICE_ACCOUNT",
+			map[string]any{},
+			fmt.Sprintf("Workload %s/%s failed to create pods because ServiceAccount %s/%s does not exist (%s); staged approval to create ServiceAccount %s/%s.", ev.OwnerKind, ev.OwnerName, ev.Namespace, saName, ev.Message, ev.Namespace, saName),
+			[]string{"Kubernetes 1.35 ServiceAccount token & ReplicaSet ReplicaFailure diagnostics"},
+			nil,
+		)
+
 	case strings.Contains(reasonLower, "forbidden") || strings.Contains(reasonLower, "rbac") || strings.Contains(reasonLower, "scc") || strings.Contains(reasonLower, "securitycontextconstraints"):
 		return e.handleScenarioAction(ctx, ev,
 			types.IssueRBACPermissionDenied,
@@ -398,10 +425,75 @@ func (e *Engine) EvaluateAndAct(ctx context.Context, ev types.DiagnosticEvent) (
 			[]string{"OpenShift 4.22 restricted-v2 SecurityContextConstraints (SCC) compliance"},
 		)
 
-	// 26. CrashLoopBackOff (Default application crash / bad rollout)
+	// 26. Pod Error Status Investigation (Pod terminated/failed with Error status & non-zero exit code)
+	case strings.EqualFold(strings.TrimSpace(ev.Reason), "Error") ||
+		strings.EqualFold(strings.TrimSpace(ev.Reason), "PodError") ||
+		strings.EqualFold(strings.TrimSpace(ev.Reason), "Init:Error") ||
+		strings.Contains(reasonLower, "pod error") ||
+		strings.Contains(reasonLower, "status=error") ||
+		strings.Contains(reasonLower, "phase=failed") ||
+		(ev.ExitCode != 0 && ev.ExitCode != 137 && !strings.Contains(reasonLower, "crashloop")):
+		return e.handlePodErrorInvestigation(ctx, ev)
+
+	// 27. CrashLoopBackOff (Default application crash / bad rollout)
 	default:
 		return e.handleCrashLoopBackOff(ctx, ev)
 	}
+}
+
+func (e *Engine) handlePodErrorInvestigation(ctx context.Context, ev types.DiagnosticEvent) (*types.TriageAssessment, error) {
+	podName := defaultStr(ev.PodName, "error-pod")
+	containerName := ev.ContainerName
+	logs := strings.TrimSpace(ev.PodLogs)
+
+	// Fetch live pod details, logs (current first, then previous fallback), and events via MCP / K8s API
+	if e.k8sMCP != nil && ev.PodName != "" {
+		_, _ = e.k8sMCP.GetPod(ctx, ev.Namespace, ev.PodName)
+		if logs == "" {
+			if out, err := e.k8sMCP.GetPodLogs(ctx, ev.Namespace, ev.PodName, containerName, false, 150); err == nil && strings.TrimSpace(out) != "" {
+				logs = strings.TrimSpace(out)
+			} else if out, err := e.k8sMCP.GetPodLogs(ctx, ev.Namespace, ev.PodName, containerName, true, 150); err == nil && strings.TrimSpace(out) != "" {
+				logs = strings.TrimSpace(out)
+			}
+		}
+		_, _ = e.k8sMCP.ListEvents(ctx, ev.Namespace, fmt.Sprintf("involvedObject.name=%s", ev.PodName))
+	}
+	if logs == "" && e.k8sClient != nil && ev.PodName != "" {
+		if out, err := e.k8sClient.GetPodLogs(ctx, ev.Namespace, ev.PodName, containerName, false, 150); err == nil && strings.TrimSpace(out) != "" {
+			logs = strings.TrimSpace(out)
+		} else if out, err := e.k8sClient.GetPodLogs(ctx, ev.Namespace, ev.PodName, containerName, true, 150); err == nil && strings.TrimSpace(out) != "" {
+			logs = strings.TrimSpace(out)
+		}
+	}
+
+	logExcerpt := logs
+	if len(logExcerpt) > 1200 {
+		logExcerpt = logExcerpt[:1200] + "..."
+	}
+	if logExcerpt == "" {
+		logExcerpt = "(no container logs returned)"
+	}
+
+	analysis := fmt.Sprintf(
+		"Pod %s/%s (container=%q, exitCode=%d, reason=%q) entered Error status. Collected container logs for LLM root-cause investigation without blind mutation.\n\nCaptured Pod Logs:\n%s",
+		ev.Namespace, podName, defaultStr(containerName, "default"), ev.ExitCode, defaultStr(ev.Reason, "Error"), logExcerpt,
+	)
+
+	return &types.TriageAssessment{
+		EventID:           ev.ID,
+		ClusterID:         ev.ClusterID,
+		OwnershipChain:    ev.OwnershipChain,
+		IssueType:         types.IssuePodError,
+		Criticality:       types.CriticalityP1High,
+		Severity:          types.SeveritySev2,
+		Summary:           fmt.Sprintf("[POD_ERROR] Pod %s/%s entered Error status (exitCode=%d); logs collected for LLM investigation.", ev.Namespace, podName, ev.ExitCode),
+		RootCauseAnalysis: analysis,
+		K8s135FeaturesUsed: []string{
+			"containers/kubernetes-mcp-server pods_log & events_list diagnostic investigation",
+			"kube-doctor Governed MCP Facilitator (read-only diagnostics auto-executed; destructive actions gated for approval)",
+		},
+		PlannedActions: []types.RemediationAction{},
+	}, nil
 }
 
 func (e *Engine) handleCrashLoopBackOff(ctx context.Context, ev types.DiagnosticEvent) (*types.TriageAssessment, error) {
@@ -931,9 +1023,56 @@ func (e *Engine) handleMissingMachine(ctx context.Context, ev types.DiagnosticEv
 }
 
 // ExecuteApprovedAction executes a single RemediationAction against both
-// containers/kubernetes-mcp-server (resources_create_or_update / resources_scale)
+// containers/kubernetes-mcp-server (resources_create_or_update / resources_scale / governed MCP tools)
 // and the Kubernetes/OpenShift API server after an admin approves its RemediationRequest CRD or GitOps PR.
 func (e *Engine) ExecuteApprovedAction(ctx context.Context, act types.RemediationAction) error {
+	// Handle governed MCP commands staged by the LLM (e.g. Gemini) facilitator guard
+	// such as MCP_TOOL_RESOURCES_DELETE (e.g. delete PVC), MCP_TOOL_PODS_DELETE, MCP_TOOL_PODS_EXEC, etc.
+	if strings.HasPrefix(act.Operation, "MCP_TOOL_") {
+		var mcpPayload struct {
+			ToolName  string         `json:"toolName"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if err := json.Unmarshal([]byte(act.PatchPayload), &mcpPayload); err != nil {
+			return fmt.Errorf("invalid approved MCP tool payload: %w", err)
+		}
+		if mcpPayload.ToolName == "" {
+			return fmt.Errorf("approved MCP action missing toolName")
+		}
+		if e.k8sMCP == nil {
+			return fmt.Errorf("kubernetes-mcp-server client not configured to execute approved tool %q", mcpPayload.ToolName)
+		}
+		_, err := e.k8sMCP.CallTool(ctx, mcpPayload.ToolName, mcpPayload.Arguments)
+		if err != nil &&
+			mcpPayload.ToolName == "resources_create_or_update" &&
+			strings.EqualFold(act.TargetKind, "Pod") &&
+			act.TargetName != "" &&
+			isImmutablePodUpdateError(err) {
+			// Kubernetes forbids mutating immutable Pod spec fields (e.g. command, env, volumes) in-place.
+			// Because the operator explicitly approved this Pod remediation, recreate the Pod by deleting
+			// the existing instance and applying a clean manifest without server-managed metadata.
+			ns := defaultStr(act.TargetNamespace, "default")
+			_, delErr := e.k8sMCP.CallTool(ctx, "pods_delete", map[string]any{
+				"namespace": ns,
+				"name":      act.TargetName,
+			})
+			if delErr != nil && e.k8sClient != nil {
+				_ = e.k8sClient.DeletePod(ctx, ns, act.TargetName, "Delete immutable Pod before recreating with approved manifest")
+			}
+			e.waitForPodDeleted(ctx, ns, act.TargetName, 10*time.Second)
+
+			recreateArgs := make(map[string]any, len(mcpPayload.Arguments))
+			for k, v := range mcpPayload.Arguments {
+				recreateArgs[k] = v
+			}
+			if rawRes, ok := recreateArgs["resource"].(string); ok && strings.TrimSpace(rawRes) != "" {
+				recreateArgs["resource"] = stripServerMetadataFromManifest(rawRes)
+			}
+			_, err = e.k8sMCP.CallTool(ctx, mcpPayload.ToolName, recreateArgs)
+		}
+		return err
+	}
+
 	switch act.TargetKind {
 	case "ResourceQuota":
 		if e.k8sMCP != nil {
@@ -1011,9 +1150,73 @@ func (e *Engine) ExecuteApprovedAction(ctx context.Context, act types.Remediatio
 		_, err := e.k8sClient.ScaleOpenShiftMachineSet(ctx, act.TargetName, replicas)
 		return err
 
+	case "PersistentVolumeClaim":
+		if act.Operation == "RECONCILE_PVC_STORAGECLASS" {
+			var parsed struct {
+				Spec struct {
+					StorageClassName string `json:"storageClassName"`
+				} `json:"spec"`
+			}
+			_ = json.Unmarshal([]byte(act.PatchPayload), &parsed)
+			scName := parsed.Spec.StorageClassName
+			if scName == "" && e.k8sClient != nil {
+				scName = e.k8sClient.GetDefaultStorageClass(ctx)
+			}
+			return e.k8sClient.RecreatePendingPVCWithStorageClass(ctx, act.TargetNamespace, act.TargetName, scName)
+		}
+		if e.k8sMCP != nil {
+			_, _ = e.k8sMCP.CreateOrUpdateResource(ctx, act.PatchPayload)
+		}
+		return e.k8sClient.PatchGenericResource(ctx, act.TargetAPIVersion, act.TargetKind, act.TargetNamespace, act.TargetName, act.PatchPayload, act.Description)
+
+	case "CertificateSigningRequest":
+		return e.k8sClient.ApproveCSR(ctx, act.TargetName, act.Description)
+
+	case "PodDisruptionBudget":
+		if e.k8sMCP != nil {
+			_, _ = e.k8sMCP.CreateOrUpdateResource(ctx, act.PatchPayload)
+		}
+		payload := act.PatchPayload
+		if e.k8sClient != nil && !e.k8sClient.IsSimulated() {
+			var existing struct {
+				Spec map[string]any `json:"spec"`
+			}
+			if err := e.k8sClient.GetResourceJSON(ctx, act.TargetAPIVersion, act.TargetKind, act.TargetNamespace, act.TargetName, &existing); err == nil {
+				if _, hasMin := existing.Spec["minAvailable"]; hasMin {
+					// Kubernetes rejects PDBs that set both minAvailable and maxUnavailable (422);
+					// clear minAvailable in the patch or only update unhealthyPodEvictionPolicy.
+					var patchObj map[string]any
+					if json.Unmarshal([]byte(payload), &patchObj) == nil {
+						if spec, ok := patchObj["spec"].(map[string]any); ok {
+							spec["minAvailable"] = nil
+							if b, err := json.Marshal(patchObj); err == nil {
+								payload = string(b)
+							}
+						}
+					}
+				}
+			}
+		}
+		return e.k8sClient.PatchGenericResource(ctx, act.TargetAPIVersion, act.TargetKind, act.TargetNamespace, act.TargetName, payload, act.Description)
+
+	case "Pod":
+		if e.k8sMCP != nil {
+			_, _ = e.k8sMCP.CreateOrUpdateResource(ctx, act.PatchPayload)
+		}
+		if err := e.k8sClient.PatchGenericResource(ctx, act.TargetAPIVersion, act.TargetKind, act.TargetNamespace, act.TargetName, act.PatchPayload, act.Description); err != nil {
+			return err
+		}
+		if act.Operation == "CLEAR_STALE_FINALIZER_AND_FORCE_DELETE_POD" {
+			return e.k8sClient.DeletePod(ctx, act.TargetNamespace, act.TargetName, act.Description)
+		}
+		return nil
+
 	default:
 		if e.k8sMCP != nil {
 			_, _ = e.k8sMCP.CreateOrUpdateResource(ctx, act.PatchPayload)
+		}
+		if e.k8sClient != nil && !e.k8sClient.ResourceExists(ctx, act.TargetAPIVersion, act.TargetKind, act.TargetNamespace, act.TargetName) {
+			return e.k8sClient.CreateGenericResource(ctx, act.TargetAPIVersion, act.TargetKind, act.TargetNamespace, act.PatchPayload, act.Description)
 		}
 		return e.k8sClient.PatchGenericResource(ctx, act.TargetAPIVersion, act.TargetKind, act.TargetNamespace, act.TargetName, act.PatchPayload, act.Description)
 	}
@@ -1082,4 +1285,92 @@ func defaultStr(val, fallback string) string {
 		return val
 	}
 	return fallback
+}
+
+func extractMissingServiceAccountName(msg string) string {
+	const marker = `serviceaccount "`
+	if idx := strings.Index(strings.ToLower(msg), marker); idx >= 0 {
+		rest := msg[idx+len(marker):]
+		if end := strings.Index(rest, `"`); end > 0 {
+			return rest[:end]
+		}
+	}
+	return ""
+}
+
+func isImmutablePodUpdateError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "pod updates may not change fields") ||
+		strings.Contains(msg, "field is immutable") ||
+		(strings.Contains(msg, "forbidden") && strings.Contains(msg, "spec"))
+}
+
+func (e *Engine) waitForPodDeleted(ctx context.Context, namespace, podName string, timeout time.Duration) {
+	if e.k8sClient == nil || e.k8sClient.IsSimulated() {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", namespace, podName)
+	for time.Now().Before(deadline) {
+		var tmp map[string]any
+		if err := e.k8sClient.GetJSON(ctx, podPath, &tmp); err != nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func stripServerMetadataFromManifest(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+			delete(obj, "status")
+			if meta, ok := obj["metadata"].(map[string]any); ok {
+				delete(meta, "uid")
+				delete(meta, "resourceVersion")
+				delete(meta, "creationTimestamp")
+				delete(meta, "generation")
+				delete(meta, "managedFields")
+				delete(meta, "selfLink")
+			}
+			if b, err := json.Marshal(obj); err == nil {
+				return string(b)
+			}
+		}
+	}
+
+	// YAML fallback: drop server-managed metadata fields so Kubernetes allows recreating the object.
+	lines := strings.Split(raw, "\n")
+	out := make([]string, 0, len(lines))
+	skipStatus := false
+	for _, line := range lines {
+		trimLine := strings.TrimSpace(line)
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") && trimLine != "" {
+			if strings.HasPrefix(trimLine, "status:") {
+				skipStatus = true
+				continue
+			}
+			skipStatus = false
+		}
+		if skipStatus {
+			continue
+		}
+		if strings.HasPrefix(trimLine, "uid:") ||
+			strings.HasPrefix(trimLine, "resourceVersion:") ||
+			strings.HasPrefix(trimLine, "creationTimestamp:") ||
+			strings.HasPrefix(trimLine, "generation:") ||
+			strings.HasPrefix(trimLine, "selfLink:") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
 }
