@@ -104,11 +104,13 @@ type k8sNodeList struct {
 type k8sPVCList struct {
 	Items []struct {
 		Metadata struct {
-			Name      string `json:"name"`
-			Namespace string `json:"namespace"`
+			Name              string `json:"name"`
+			Namespace         string `json:"namespace"`
+			CreationTimestamp string `json:"creationTimestamp"`
 		} `json:"metadata"`
 		Spec struct {
-			Resources struct {
+			StorageClassName string `json:"storageClassName"`
+			Resources        struct {
 				Requests map[string]string `json:"requests"`
 			} `json:"resources"`
 		} `json:"spec"`
@@ -457,22 +459,47 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 	// 3. Scan PVCs for Pending
 	var pvcList k8sPVCList
 	if err := c.GetJSON(ctx, "/api/v1/persistentvolumeclaims", &pvcList); err == nil {
+		var knownSCs map[string]bool
 		for _, pvc := range pvcList.Items {
-			if isSystemNamespace(pvc.Metadata.Namespace) {
+			if isSystemNamespace(pvc.Metadata.Namespace) || !strings.EqualFold(pvc.Status.Phase, "Pending") {
 				continue
 			}
-			if strings.EqualFold(pvc.Status.Phase, "Pending") {
-				events = append(events, types.DiagnosticEvent{
-					ID:             fmt.Sprintf("pvc-pending:%s/%s", pvc.Metadata.Namespace, pvc.Metadata.Name),
-					ClusterVersion: clusterVer,
-					Namespace:      pvc.Metadata.Namespace,
-					PVCName:        pvc.Metadata.Name,
-					CurrentStorage: pvc.Spec.Resources.Requests["storage"],
-					Reason:         "ProvisioningFailed",
-					Message:        fmt.Sprintf("PersistentVolumeClaim %s/%s is stuck in Pending phase", pvc.Metadata.Namespace, pvc.Metadata.Name),
-					Timestamp:      time.Now().UTC(),
-				})
+			if knownSCs == nil {
+				knownSCs = map[string]bool{}
+				var scList struct {
+					Items []struct {
+						Metadata struct {
+							Name string `json:"name"`
+						} `json:"metadata"`
+					} `json:"items"`
+				}
+				if err := c.GetJSON(ctx, "/apis/storage.k8s.io/v1/storageclasses", &scList); err == nil {
+					for _, sc := range scList.Items {
+						knownSCs[sc.Metadata.Name] = true
+					}
+				}
 			}
+			missingSC := pvc.Spec.StorageClassName != "" && len(knownSCs) > 0 && !knownSCs[pvc.Spec.StorageClassName]
+			if !missingSC && pvc.Metadata.CreationTimestamp != "" {
+				if createdAt, err := time.Parse(time.RFC3339, pvc.Metadata.CreationTimestamp); err == nil && time.Since(createdAt) < 30*time.Second {
+					// Give WaitForFirstConsumer / CSI provisioners 30s to bind when the StorageClass exists.
+					continue
+				}
+			}
+			msg := fmt.Sprintf("PersistentVolumeClaim %s/%s is stuck in Pending phase", pvc.Metadata.Namespace, pvc.Metadata.Name)
+			if missingSC {
+				msg = fmt.Sprintf("PersistentVolumeClaim %s/%s is stuck in Pending phase (StorageClass %q not found)", pvc.Metadata.Namespace, pvc.Metadata.Name, pvc.Spec.StorageClassName)
+			}
+			events = append(events, types.DiagnosticEvent{
+				ID:             fmt.Sprintf("pvc-pending:%s/%s", pvc.Metadata.Namespace, pvc.Metadata.Name),
+				ClusterVersion: clusterVer,
+				Namespace:      pvc.Metadata.Namespace,
+				PVCName:        pvc.Metadata.Name,
+				CurrentStorage: pvc.Spec.Resources.Requests["storage"],
+				Reason:         "ProvisioningFailed",
+				Message:        msg,
+				Timestamp:      time.Now().UTC(),
+			})
 		}
 	}
 

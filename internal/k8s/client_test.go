@@ -1025,3 +1025,68 @@ func TestScanClusterHealthDetectsReplicaSetFailure(t *testing.T) {
 		t.Fatalf("unexpected ReplicaFailure event: %+v", events[0])
 	}
 }
+
+func TestScanClusterHealthSkipsTransientPendingPVCWithValidStorageClass(t *testing.T) {
+	nowStr := time.Now().UTC().Add(-5 * time.Second).Format(time.RFC3339)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"gitVersion": "v1.36.4"})
+	})
+	mux.HandleFunc("/apis/storage.k8s.io/v1/storageclasses", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{"metadata": map[string]any{"name": "standard"}},
+			},
+		})
+	})
+	mux.HandleFunc("/api/v1/persistentvolumeclaims", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{
+					"metadata": map[string]any{
+						"name":              "worker-data-pvc",
+						"namespace":         "error-demo",
+						"creationTimestamp": nowStr,
+					},
+					"spec": map[string]any{
+						"storageClassName": "standard",
+						"resources":        map[string]any{"requests": map[string]string{"storage": "1Gi"}},
+					},
+					"status": map[string]any{"phase": "Pending"},
+				},
+				{
+					"metadata": map[string]any{
+						"name":              "misconfigured-pvc",
+						"namespace":         "storage-demo",
+						"creationTimestamp": nowStr,
+					},
+					"spec": map[string]any{
+						"storageClassName": "nonexistent-fast-ssd",
+						"resources":        map[string]any{"requests": map[string]string{"storage": "10Gi"}},
+					},
+					"status": map[string]any{"phase": "Pending"},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	t.Setenv("KUBE_API_SERVER", srv.URL)
+	t.Setenv("KUBE_BEARER_TOKEN", "tok")
+	t.Setenv("KUBE_SIMULATION_MODE", "false")
+
+	kc := NewClient()
+	events, err := kc.ScanClusterHealth(context.Background())
+	if err != nil {
+		t.Fatalf("ScanClusterHealth failed: %v", err)
+	}
+	if len(events) != 1 || events[0].PVCName != "misconfigured-pvc" {
+		t.Fatalf("expected only misconfigured-pvc event (skipping transient worker-data-pvc), got %+v", events)
+	}
+}
