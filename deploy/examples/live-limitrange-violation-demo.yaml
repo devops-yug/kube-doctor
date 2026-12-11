@@ -1,0 +1,73 @@
+# Live LimitRange Violation (ReplicaSet FailedCreate) Demo (Kubernetes >= 1.35 / OpenShift >= 4.22)
+#
+# What this manifest creates:
+# 1. Namespace `limitrange-demo`
+# 2. LimitRange `default-limits` capping max Container memory at `128Mi`
+# 3. Deployment `heavy-worker` requesting `512Mi` memory limit
+#
+# Expected cluster failure:
+# - Deployment `heavy-worker` remains at `0/1` ready replicas (`ReplicaFailure=True`).
+# - ReplicaSet emits `FailedCreate`:
+#   `maximum memory usage per Container is 128Mi, but limit is 512Mi`
+# - kube-doctor's autonomous watcher detects the ReplicaFailure, classifies `LIMIT_RANGE_VIOLATION`,
+#   and stages a `RemediationRequest` approval to update the Namespace `LimitRange`.
+#
+# Usage:
+#   kubectl apply -f deploy/examples/live-limitrange-violation-demo.yaml
+#   kubectl -n limitrange-demo get limitrange,deploy,rs,events
+#   curl -s http://localhost:8080/v1/incidents | jq
+#
+# Cleanup:
+#   kubectl delete -f deploy/examples/live-limitrange-violation-demo.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: limitrange-demo
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: default-limits
+  namespace: limitrange-demo
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: "100m"
+        memory: "128Mi"
+      defaultRequest:
+        cpu: "50m"
+        memory: "64Mi"
+      max:
+        cpu: "500m"
+        memory: "128Mi"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: heavy-worker
+  namespace: limitrange-demo
+  labels:
+    app: heavy-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: heavy-worker
+  template:
+    metadata:
+      labels:
+        app: heavy-worker
+    spec:
+      containers:
+        - name: worker
+          image: busybox:1.36
+          command: ["sh", "-c", "echo 'heavy-worker running'; sleep 3600"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "200m"
+              memory: "512Mi"

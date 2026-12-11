@@ -335,3 +335,134 @@ func TestBuildGeminiMCPToolDeclarationsNoEmptyObjectProperties(t *testing.T) {
 		t.Fatalf("expected %s in tool declarations", mcp.ToolNamespacesList)
 	}
 }
+
+func TestCommandGuardAndGeminiHelpersCoverage(t *testing.T) {
+	// intArg branches
+	for _, tc := range []struct {
+		v    any
+		want int
+		ok   bool
+	}{
+		{42, 42, true},
+		{int64(7), 7, true},
+		{float64(9), 9, true},
+		{json.Number("12"), 12, true},
+		{"bad", 0, false},
+		{nil, 0, false},
+	} {
+		got, ok := intArg(map[string]any{"x": tc.v}, "x")
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("intArg(%v) = (%d, %v), want (%d, %v)", tc.v, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	if formatTarget("", "node-1") != "node-1" || formatTarget("ns", "") != "ns/<unnamed>" || formatTarget("", "") != "<unspecified>" {
+		t.Fatal("unexpected formatTarget results")
+	}
+	if !isCriticalNamespace("kube-system") || isCriticalNamespace("app-prod") {
+		t.Fatal("unexpected isCriticalNamespace results")
+	}
+	if !isHighImpactMutationKind("Node") || !isHighImpactMutationKind("ResourceQuota") || isHighImpactMutationKind("ConfigMap") {
+		t.Fatal("unexpected isHighImpactMutationKind results")
+	}
+
+	contents := buildGeminiContents([]types.ChatMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "   "},
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", Content: "hello"},
+	})
+	if len(contents) != 2 || contents[0].Role != "user" || contents[1].Role != "model" {
+		t.Fatalf("unexpected buildGeminiContents: %+v", contents)
+	}
+
+	// invokeGeminiGenerateContent error paths (HTTP 400 and API error body)
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/http400/models/m:generateContent" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`bad request`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota"}}`))
+	}))
+	defer errSrv.Close()
+
+	t.Setenv("GEMINI_API_KEY", "k")
+	t.Setenv("GEMINI_BASE_URL", errSrv.URL+"/http400")
+	t.Setenv("GEMINI_MODEL", "m")
+	t.Setenv("GEMINI_MAX_TOOL_ROUNDS", "20") // tests cap at 10
+	eng := NewEngine(rag.NewEngine(""), remediation.NewEngine(k8s.NewClient(), gitops.NewManager(k8s.NewClient())))
+	if _, err := eng.invokeGeminiGenerateContent(context.Background(), geminiRequest{}); err == nil {
+		t.Fatal("expected HTTP 400 error from invokeGeminiGenerateContent")
+	}
+	eng.geminiConfig.BaseURL = errSrv.URL
+	if _, err := eng.invokeGeminiGenerateContent(context.Background(), geminiRequest{}); err == nil {
+		t.Fatal("expected API error from invokeGeminiGenerateContent")
+	}
+
+	// executeReadOnlyMCPCommand live K8s API fallback for pods_log
+	k8sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("pod log output"))
+	}))
+	defer k8sSrv.Close()
+	t.Setenv("KUBE_API_SERVER", k8sSrv.URL)
+	t.Setenv("KUBE_BEARER_TOKEN", "tok")
+	t.Setenv("KUBE_SIMULATION_MODE", "false")
+	liveKC := k8s.NewClient()
+	engLive := NewEngine(rag.NewEngine(""), remediation.NewEngine(liveKC, gitops.NewManager(liveKC)), liveKC)
+	out, err := engLive.executeReadOnlyMCPCommand(context.Background(), mcp.ToolPodsLog, map[string]any{"namespace": "prod", "name": "p1", "tail": 10})
+	if err != nil || out != "pod log output" {
+		t.Fatalf("expected live pods_log fallback, got %q (%v)", out, err)
+	}
+
+	// DiagnoseAndRemediateEvent with Gemini enabled
+	gemOKSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{
+				{
+					"content": map[string]any{
+						"role":  "model",
+						"parts": []map[string]any{{"text": "Root cause: ConfigMap worker-config has invalid DB_HOST."}},
+					},
+				},
+			},
+			"usageMetadata": map[string]int{"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15},
+		})
+	}))
+	defer gemOKSrv.Close()
+	t.Setenv("GEMINI_BASE_URL", gemOKSrv.URL)
+	t.Setenv("KUBE_SIMULATION_MODE", "true")
+	simKC := k8s.NewClient()
+	gemOK := NewEngine(rag.NewEngine(""), remediation.NewEngine(simKC, gitops.NewManager(simKC)), simKC)
+	assess, analysis, err := gemOK.DiagnoseAndRemediateEvent(context.Background(), types.DiagnosticEvent{
+		Namespace: "error-demo",
+		PodName:   "error-demo-worker",
+		ExitCode:  1,
+		Reason:    "Error",
+		PodLogs:   "FATAL: invalid DB_HOST",
+	})
+	if err != nil || assess == nil || !strings.Contains(analysis, "ConfigMap worker-config") {
+		t.Fatalf("DiagnoseAndRemediateEvent with Gemini failed: err=%v analysis=%q", err, analysis)
+	}
+
+	// Per-request Gemini model override via ChatCompletionRequest.Model
+	var requestedPath string
+	overrideSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedPath = r.URL.Path
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{
+				{"content": map[string]any{"role": "model", "parts": []map[string]any{{"text": "ok"}}}},
+			},
+		})
+	}))
+	defer overrideSrv.Close()
+	t.Setenv("GEMINI_BASE_URL", overrideSrv.URL)
+	gemOverride := NewEngine(rag.NewEngine(""), remediation.NewEngine(simKC, gitops.NewManager(simKC)), simKC)
+	chatResp, err := gemOverride.ChatCompletion(context.Background(), types.ChatCompletionRequest{
+		Model:    "gemini-2.5-pro",
+		Messages: []types.ChatMessage{{Role: "user", Content: "check cluster"}},
+	})
+	if err != nil || chatResp.Model != "gemini-2.5-pro" || requestedPath != "/models/gemini-2.5-pro:generateContent" {
+		t.Fatalf("expected per-request gemini-2.5-pro override, got model=%q path=%q err=%v", chatResp.Model, requestedPath, err)
+	}
+}

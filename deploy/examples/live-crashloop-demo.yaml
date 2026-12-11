@@ -1,0 +1,60 @@
+# Live CrashLoopBackOff Demo (Kubernetes >= 1.35 / OpenShift >= 4.22)
+#
+# What this manifest creates:
+# 1. Namespace `crashloop-demo`
+# 2. Deployment `metrics-exporter` whose container crashes on startup with exit code 1
+#
+# Expected cluster failure:
+# - Pod `metrics-exporter-*` enters `CrashLoopBackOff` with previous container logs explaining
+#   the missing configuration flag (`--listen-address`).
+# - kube-doctor's autonomous watcher detects `POD_CRASH_LOOP_BACKOFF`, fetches previous logs
+#   via `containers/kubernetes-mcp-server` (`pods_log previous=true`), and runs LLM triage.
+#
+# Usage:
+#   kubectl apply -f deploy/examples/live-crashloop-demo.yaml
+#   kubectl -n crashloop-demo get pods
+#   curl -s http://localhost:8080/v1/incidents | jq
+#
+# Cleanup:
+#   kubectl delete -f deploy/examples/live-crashloop-demo.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: crashloop-demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: metrics-exporter
+  namespace: crashloop-demo
+  labels:
+    app: metrics-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: metrics-exporter
+  template:
+    metadata:
+      labels:
+        app: metrics-exporter
+    spec:
+      containers:
+        - name: exporter
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              echo "[INFO] Starting metrics-exporter v2.1.0..."
+              echo "[ERROR] Missing required environment variable METRICS_LISTEN_ADDR"
+              echo "[FATAL] Startup validation failed; exiting with code 1"
+              exit 1
+          resources:
+            requests:
+              cpu: "25m"
+              memory: "64Mi"
+            limits:
+              cpu: "100m"
+              memory: "128Mi"

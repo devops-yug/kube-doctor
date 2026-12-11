@@ -138,12 +138,36 @@ spec:
               value: "local-hub"
             - name: WATCH_INTERVAL_SECONDS
               value: "15"
+            - name: IGNORE_NAMESPACES
+              valueFrom:
+                configMapKeyRef:
+                  name: kube-doctor-config
+                  key: IGNORE_NAMESPACES
+                  optional: true
             - name: K8S_MCP_SERVER_URL
               value: "http://127.0.0.1:8081/mcp"
             - name: GITOPS_REPO_URL
               value: "https://github.com/org/k8s-gitops-fleet"
             - name: UPSTREAM_LLM_BASE_URL
               value: "http://host.containers.internal:11434"
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kube-doctor-llm-secrets
+                  key: GEMINI_API_KEY
+                  optional: true
+            - name: GEMINI_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: kube-doctor-config
+                  key: GEMINI_MODEL
+                  optional: true
+            - name: LLM_PROVIDER
+              valueFrom:
+                configMapKeyRef:
+                  name: kube-doctor-config
+                  key: LLM_PROVIDER
+                  optional: true
           resources:
             requests:
               cpu: "200m"

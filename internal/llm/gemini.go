@@ -171,9 +171,14 @@ func (e *Engine) callGeminiWithMCPFacilitator(
 	ragDocs []rag.Document,
 	assessment *types.TriageAssessment,
 	ev *types.DiagnosticEvent,
+	modelOverride ...string,
 ) (*GeminiFacilitatorResult, error) {
 	if e.geminiConfig.APIKey == "" {
 		return nil, fmt.Errorf("GEMINI_API_KEY is not configured")
+	}
+	activeModel := e.geminiConfig.Model
+	if len(modelOverride) > 0 && strings.TrimSpace(modelOverride[0]) != "" {
+		activeModel = strings.TrimSpace(modelOverride[0])
 	}
 
 	var sysBuilder strings.Builder
@@ -211,7 +216,7 @@ func (e *Engine) callGeminiWithMCPFacilitator(
 	}
 
 	for round := 0; round < maxRounds; round++ {
-		log.Printf("[LLM/GEMINI] Invoking model=%s round=%d/%d tools=%d", e.geminiConfig.Model, round+1, maxRounds, len(tools[0].FunctionDeclarations))
+		log.Printf("[LLM/GEMINI] Invoking model=%s round=%d/%d tools=%d", activeModel, round+1, maxRounds, len(tools[0].FunctionDeclarations))
 		gemReq := geminiRequest{
 			SystemInstruction: &geminiContent{
 				Parts: []geminiPart{{Text: sysBuilder.String()}},
@@ -223,7 +228,7 @@ func (e *Engine) callGeminiWithMCPFacilitator(
 			},
 		}
 
-		gemResp, err := e.invokeGeminiGenerateContent(ctx, gemReq)
+		gemResp, err := e.invokeGeminiGenerateContent(ctx, gemReq, activeModel)
 		if err != nil {
 			return nil, err
 		}
@@ -255,7 +260,7 @@ func (e *Engine) callGeminiWithMCPFacilitator(
 		// If Gemini produced a final answer with no tool calls, we're done!
 		if len(funcCalls) == 0 {
 			res.Text = strings.TrimSpace(strings.Join(textParts, "\n"))
-			log.Printf("[LLM/GEMINI] Completed model=%s tokens=%d toolCalls=%d stagedApprovals=%d", e.geminiConfig.Model, res.TotalTokens, len(res.CommandTrace), len(res.StagedActions))
+			log.Printf("[LLM/GEMINI] Completed model=%s tokens=%d toolCalls=%d stagedApprovals=%d", activeModel, res.TotalTokens, len(res.CommandTrace), len(res.StagedActions))
 			return res, nil
 		}
 
@@ -350,7 +355,7 @@ func (e *Engine) callGeminiWithMCPFacilitator(
 			Temperature: 0.2,
 		},
 	}
-	if finalResp, err := e.invokeGeminiGenerateContent(ctx, finalReq); err == nil && len(finalResp.Candidates) > 0 {
+	if finalResp, err := e.invokeGeminiGenerateContent(ctx, finalReq, activeModel); err == nil && len(finalResp.Candidates) > 0 {
 		var parts []string
 		for _, p := range finalResp.Candidates[0].Content.Parts {
 			if p.Text != "" {
@@ -440,13 +445,17 @@ func (e *Engine) stageApprovalForMCPCommand(
 	return &act, fallbackID, "", ""
 }
 
-func (e *Engine) invokeGeminiGenerateContent(ctx context.Context, payload geminiRequest) (*geminiResponse, error) {
+func (e *Engine) invokeGeminiGenerateContent(ctx context.Context, payload geminiRequest, modelOverride ...string) (*geminiResponse, error) {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
 
-	endpoint := fmt.Sprintf("%s/models/%s:generateContent", e.geminiConfig.BaseURL, e.geminiConfig.Model)
+	model := e.geminiConfig.Model
+	if len(modelOverride) > 0 && strings.TrimSpace(modelOverride[0]) != "" {
+		model = strings.TrimSpace(modelOverride[0])
+	}
+	endpoint := fmt.Sprintf("%s/models/%s:generateContent", e.geminiConfig.BaseURL, model)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err

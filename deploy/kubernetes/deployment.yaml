@@ -103,6 +103,18 @@ data:
     version = "v1"
     kind = "Secret"
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kube-doctor-config
+  namespace: kube-doctor-system
+data:
+  # Comma-separated namespaces (exact or trailing '*' prefix wildcard) ignored by the autonomous cluster scanner.
+  IGNORE_NAMESPACES: "kube-system,kube-public,kube-node-lease,local-path-storage,kube-doctor-system"
+  # Gemini model & LLM provider selection (e.g. gemini-2.5-flash, gemini-2.5-pro)
+  GEMINI_MODEL: "gemini-4-carbon"
+  LLM_PROVIDER: "auto"
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -131,6 +143,12 @@ spec:
               value: "8080"
             - name: WATCH_INTERVAL_SECONDS
               value: "15"
+            - name: IGNORE_NAMESPACES
+              valueFrom:
+                configMapKeyRef:
+                  name: kube-doctor-config
+                  key: IGNORE_NAMESPACES
+                  optional: true
             - name: K8S_MCP_SERVER_URL
               value: "http://127.0.0.1:8081/mcp"
             - name: GITOPS_REPO_URL
@@ -146,9 +164,17 @@ spec:
                   key: GEMINI_API_KEY
                   optional: true
             - name: GEMINI_MODEL
-              value: "gemini-2.5-flash"
+              valueFrom:
+                configMapKeyRef:
+                  name: kube-doctor-config
+                  key: GEMINI_MODEL
+                  optional: true
             - name: LLM_PROVIDER
-              value: "auto"
+              valueFrom:
+                configMapKeyRef:
+                  name: kube-doctor-config
+                  key: LLM_PROVIDER
+                  optional: true
           resources:
             requests:
               cpu: "200m"

@@ -234,6 +234,20 @@ func TestMCPServerAndK8sMCPClient(t *testing.T) {
 	}
 	simClient := NewK8sMCPClient()
 	simClient.simulate = true
+	if !simClient.IsSimulated() {
+		t.Fatal("expected simClient.IsSimulated() == true")
+	}
 	_, _ = simClient.CallTool(ctx, "unknown_sim_tool", map[string]any{"namespace": "default", "name": "x"})
 	_, _ = simClient.CallTool(ctx, "pods_get", map[string]any{"name": "noobaa-core-0"})
+	_, _ = simClient.GetPod(ctx, "default", "p1")
+	_, _ = simClient.GetPodLogs(ctx, "default", "p1", "c1", true, 50)
+	_, _ = simClient.GetNodeStatsSummary(ctx, "n1")
+	_, _ = simClient.ListEvents(ctx, "default", "")
+	_, _ = simClient.GetResource(ctx, "v1", "ConfigMap", "default", "cm1")
+	_, _ = simClient.DeleteResource(ctx, "v1", "PersistentVolumeClaim", "default", "pvc1")
+	_, _ = simClient.DeletePod(ctx, "default", "p1")
+	_, _ = simClient.ExecPod(ctx, "default", "p1", "c1", []string{"ls"})
+	if len(simClient.CallRecords()) == 0 {
+		t.Fatal("expected recorded MCP calls")
+	}
 }

@@ -539,6 +539,33 @@ func (e *Engine) handleImagePullBackOff(ctx context.Context, ev types.Diagnostic
 	if e.k8sMCP != nil {
 		_, _ = e.k8sMCP.ListEvents(ctx, ev.Namespace, fmt.Sprintf("involvedObject.name=%s", ev.PodName))
 	}
+	// On standard Kubernetes clusters without OpenShift ImageDigestMirrorSet, target the owning workload in ev.Namespace.
+	if e.k8sClient != nil && !e.k8sClient.IsSimulated() && ev.Namespace != "" && ev.OwnerName != "" &&
+		!e.k8sClient.ResourceExists(ctx, "apiextensions.k8s.io/v1", "CustomResourceDefinition", "", "imagedigestmirrorsets.config.openshift.io") {
+		wlKind := defaultStr(ev.OwnerKind, "Deployment")
+		return e.handleScenarioAction(ctx, ev,
+			types.IssueImagePullBackOff,
+			types.CriticalityP1High,
+			types.SeveritySev2,
+			types.PolicyApprovalRequired,
+			"apps/v1", wlKind, ev.Namespace, ev.OwnerName,
+			"ROLLOUT_RESTART_OR_FIX_IMAGE",
+			map[string]any{
+				"spec": map[string]any{
+					"template": map[string]any{
+						"metadata": map[string]any{
+							"annotations": map[string]string{
+								"kubedoctor.io/image-reconcile": time.Now().UTC().Format(time.RFC3339),
+							},
+						},
+					},
+				},
+			},
+			fmt.Sprintf("Pod %s/%s (%s/%s) failed with ImagePullBackOff (%s). Inspected events via containers/kubernetes-mcp-server (events_list) and staged workload reconciliation in namespace %s for approval.", ev.Namespace, ev.PodName, wlKind, ev.OwnerName, ev.Message, ev.Namespace),
+			[]string{"Kubernetes 1.35 Kubelet Image Pull Credential Provider & KubeletSeparateDiskGC"},
+			nil,
+		)
+	}
 	return e.handleScenarioAction(ctx, ev,
 		types.IssueImagePullBackOff,
 		types.CriticalityP1High,

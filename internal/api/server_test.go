@@ -609,5 +609,19 @@ func TestAllHTTPGatewayEndpointsAndErrorPaths(t *testing.T) {
 	if rec := doReq(http.MethodPost, "/v1/webhooks/gitlab", `invalid`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid /v1/webhooks/gitlab, got %d", rec.Code)
 	}
+
+	// /v1/investigate/pod
+	if rec := doReq(http.MethodGet, "/v1/investigate/pod", ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /v1/investigate/pod, got %d", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/v1/investigate/pod", `invalid`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid /v1/investigate/pod, got %d", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/v1/investigate/pod", `{"namespace":"error-demo"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on missing podName /v1/investigate/pod, got %d", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/v1/investigate/pod", `{"podName":"error-demo-worker","podLogs":"FATAL: error"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/investigate/pod failed: %d: %s", rec.Code, rec.Body.String())
+	}
 }
 

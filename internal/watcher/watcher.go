@@ -165,10 +165,18 @@ func (w *Watcher) ScanAndRemediate(ctx context.Context, source string, forceReev
 
 		w.mu.RLock()
 		lastSeen, alreadySeen := w.seenEvents[fingerprint]
+		hasActiveIncident := false
+		for _, inc := range w.incidents {
+			if !inc.IsResolved() && inc.Event.ID == fingerprint {
+				hasActiveIncident = true
+				break
+			}
+		}
 		w.mu.RUnlock()
 
-		// Cooldown of 5 minutes for the exact same fingerprint unless forceReevaluate is requested
-		if alreadySeen && !forceReevaluate && time.Since(lastSeen) < 5*time.Minute {
+		// Skip creating a duplicate incident if an active (unresolved) incident for this exact
+		// fingerprint already exists, or if we are within the 5-minute cooldown window.
+		if !forceReevaluate && (hasActiveIncident || (alreadySeen && time.Since(lastSeen) < 5*time.Minute)) {
 			continue
 		}
 
@@ -386,6 +394,72 @@ func (w *Watcher) VerifyRemediationEffectiveness(ctx context.Context) []Incident
 	return out
 }
 
+func (w *Watcher) checkWorkloadResolved(ctx context.Context, ns, ownerKind, ownerName string) (string, bool) {
+	if (!strings.EqualFold(ownerKind, "Deployment") && !strings.EqualFold(ownerKind, "StatefulSet")) || ownerName == "" {
+		return "", false
+	}
+	plural := "deployments"
+	if strings.EqualFold(ownerKind, "StatefulSet") {
+		plural = "statefulsets"
+	}
+	var wl struct {
+		Spec   struct{ Replicas int `json:"replicas"` }      `json:"spec"`
+		Status struct{ ReadyReplicas int `json:"readyReplicas"` } `json:"status"`
+	}
+	wlErr := w.k8sClient.GetJSON(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/%s/%s", ns, plural, ownerName), &wl)
+	if wlErr != nil && strings.Contains(wlErr.Error(), " returned 404") {
+		return fmt.Sprintf("%s %s/%s was removed from the cluster", ownerKind, ns, ownerName), true
+	}
+	if wlErr == nil && wl.Spec.Replicas > 0 && wl.Status.ReadyReplicas >= wl.Spec.Replicas {
+		return fmt.Sprintf("%s %s/%s is now healthy (%d/%d ready)", ownerKind, ns, ownerName, wl.Status.ReadyReplicas, wl.Spec.Replicas), true
+	}
+	return "", false
+}
+
+func (w *Watcher) checkExternalResolution(ctx context.Context, ev types.DiagnosticEvent) (string, bool) {
+	if w.k8sClient == nil || w.k8sClient.IsSimulated() {
+		return "", false
+	}
+	ns := ev.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+	if ev.PodName != "" {
+		var pod struct {
+			Status struct {
+				Phase             string `json:"phase"`
+				ContainerStatuses []struct {
+					Ready bool `json:"ready"`
+				} `json:"containerStatuses"`
+			} `json:"status"`
+		}
+		err := w.k8sClient.GetJSON(ctx, fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", ns, ev.PodName), &pod)
+		if err == nil {
+			allReady := strings.EqualFold(pod.Status.Phase, "Running") && len(pod.Status.ContainerStatuses) > 0
+			for _, cs := range pod.Status.ContainerStatuses {
+				if !cs.Ready {
+					allReady = false
+					break
+				}
+			}
+			if allReady {
+				return fmt.Sprintf("Pod %s/%s is now Running and Ready", ns, ev.PodName), true
+			}
+			return "", false
+		}
+		if strings.Contains(err.Error(), " returned 404") {
+			if msg, ok := w.checkWorkloadResolved(ctx, ns, ev.OwnerKind, ev.OwnerName); ok {
+				return msg, true
+			}
+			if ev.OwnerName == "" {
+				return fmt.Sprintf("Pod %s/%s was removed from the cluster", ns, ev.PodName), true
+			}
+		}
+		return "", false
+	}
+	return w.checkWorkloadResolved(ctx, ns, ev.OwnerKind, ev.OwnerName)
+}
+
 func (w *Watcher) evaluateSingleIncidentEffectiveness(ctx context.Context, ev types.DiagnosticEvent, assessment *types.TriageAssessment, checks int) *types.EffectivenessReport {
 	now := time.Now().UTC()
 	targetRes := fmt.Sprintf("%s/%s", ev.OwnerKind, ev.OwnerName)
@@ -427,6 +501,23 @@ func (w *Watcher) evaluateSingleIncidentEffectiveness(ctx context.Context, ev ty
 		act := assessment.PlannedActions[0]
 		targetRes = fmt.Sprintf("%s/%s", act.TargetKind, act.TargetName)
 		if act.Status == "PENDING_APPROVAL" {
+			if resolvedNote, ok := w.checkExternalResolution(ctx, ev); ok {
+				if w.remediationEngine != nil && w.remediationEngine.GitOpsManager() != nil && act.ApprovalID != "" {
+					w.remediationEngine.GitOpsManager().AutoResolvePending(act.ApprovalID, resolvedNote)
+				}
+				assessment.PlannedActions[0].Status = "RESOLVED_EXTERNALLY"
+				return &types.EffectivenessReport{
+					VerificationStatus: "VERIFIED_HEALTHY",
+					EffectivenessScore: 100,
+					TargetResource:     targetRes,
+					PodReadyVerified:   true,
+					SpecDriftDetected:  false,
+					RestartsSinceFix:   0,
+					Message:            fmt.Sprintf("%s; staged approval %s is no longer needed.", resolvedNote, act.ApprovalID),
+					ChecksPerformed:    checks,
+					LastVerifiedAt:     now,
+				}
+			}
 			return &types.EffectivenessReport{
 				VerificationStatus: "AWAITING_APPROVAL",
 				EffectivenessScore: 0,

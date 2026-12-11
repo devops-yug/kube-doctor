@@ -1,0 +1,52 @@
+# Live ImagePullBackOff / ErrImagePull Demo (Kubernetes >= 1.35 / OpenShift >= 4.22)
+#
+# What this manifest creates:
+# 1. Namespace `imagepull-demo`
+# 2. Deployment `checkout-ui` referencing a nonexistent image tag (`busybox:nonexistent-tag-9999`)
+#
+# Expected cluster failure:
+# - Pod `checkout-ui-*` enters `ErrImagePull` -> `ImagePullBackOff`.
+# - kube-doctor's autonomous watcher detects `IMAGE_PULL_BACKOFF`, inspects pod events via
+#   `containers/kubernetes-mcp-server`, and stages an approval request for remediation.
+#
+# Usage:
+#   kubectl apply -f deploy/examples/live-imagepull-demo.yaml
+#   kubectl -n imagepull-demo get pods
+#   curl -s http://localhost:8080/v1/incidents | jq
+#
+# Cleanup:
+#   kubectl delete -f deploy/examples/live-imagepull-demo.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: imagepull-demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-ui
+  namespace: imagepull-demo
+  labels:
+    app: checkout-ui
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: checkout-ui
+  template:
+    metadata:
+      labels:
+        app: checkout-ui
+    spec:
+      containers:
+        - name: web
+          image: busybox:nonexistent-tag-9999
+          command: ["sh", "-c", "sleep 3600"]
+          resources:
+            requests:
+              cpu: "25m"
+              memory: "32Mi"
+            limits:
+              cpu: "100m"
+              memory: "64Mi"

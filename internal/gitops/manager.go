@@ -432,6 +432,37 @@ func (m *Manager) Reject(id, actor string) (*types.ApprovalRequest, error) {
 	return req, nil
 }
 
+// AutoResolvePending marks a PENDING approval as RESOLVED_EXTERNALLY when the underlying
+// Pod or workload is already healthy or deleted on the cluster.
+func (m *Manager) AutoResolvePending(id, reason string) {
+	m.mu.Lock()
+	req, ok := m.findApprovalLocked(id)
+	if !ok || !strings.EqualFold(req.Status, "PENDING") {
+		m.mu.Unlock()
+		return
+	}
+	now := time.Now().UTC()
+	req.Status = "RESOLVED_EXTERNALLY"
+	req.ApprovedBy = "cluster-reconciler"
+	req.UpdatedAt = now
+	req.Action.Status = "RESOLVED_EXTERNALLY"
+	req.CRDManifestYAML = updateCRDManifestYAMLStatus(req.CRDManifestYAML, false, "ResolvedExternally", "cluster-reconciler", "")
+	crdName := req.CRDName
+	ns := req.Namespace
+	m.mu.Unlock()
+
+	if m.k8sClient != nil && crdName != "" {
+		statusPatch, _ := json.Marshal(map[string]any{
+			"status": map[string]any{
+				"phase":      "ResolvedExternally",
+				"approvedBy": "cluster-reconciler",
+			},
+		})
+		_ = m.k8sClient.PatchRemediationRequestStatus(context.Background(), ns, crdName, string(statusPatch),
+			fmt.Sprintf("Mark RemediationRequest %s/%s status.phase=ResolvedExternally (%s)", ns, crdName, reason))
+	}
+}
+
 func updateCRDManifestYAMLStatus(yamlStr string, approved bool, phase, actor, executedAt string) string {
 	if yamlStr == "" {
 		return ""

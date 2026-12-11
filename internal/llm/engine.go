@@ -299,7 +299,11 @@ func (e *Engine) ChatCompletion(ctx context.Context, req types.ChatCompletionReq
 
 	// 4. If Gemini is enabled, run the governed MCP facilitator loop where kube-doctor mediates all tool calls
 	if e.IsGeminiEnabled() {
-		if gemRes, err := e.callGeminiWithMCPFacilitator(ctx, req.Messages, ragDocs, assessment, req.DiagnosticEvent); err == nil && gemRes != nil {
+		gemModel := e.geminiConfig.Model
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Model)), "gemini-") {
+			gemModel = strings.TrimSpace(req.Model)
+		}
+		if gemRes, err := e.callGeminiWithMCPFacilitator(ctx, req.Messages, ragDocs, assessment, req.DiagnosticEvent, gemModel); err == nil && gemRes != nil {
 			if assessment == nil && (len(gemRes.StagedActions) > 0 || len(gemRes.CommandTrace) > 0) {
 				assessment = &types.TriageAssessment{
 					EventID:     fmt.Sprintf("chat-%d", time.Now().UnixNano()),
@@ -327,7 +331,7 @@ func (e *Engine) ChatCompletion(ctx context.Context, req types.ChatCompletionReq
 				ID:      fmt.Sprintf("chatcmpl-kd-gem-%d", time.Now().UnixNano()),
 				Object:  "chat.completion",
 				Created: time.Now().Unix(),
-				Model:   e.geminiConfig.Model,
+				Model:   gemModel,
 				Choices: []types.ChatCompletionChoice{
 					{
 						Index: 0,

@@ -1090,3 +1090,111 @@ func TestScanClusterHealthSkipsTransientPendingPVCWithValidStorageClass(t *testi
 		t.Fatalf("expected only misconfigured-pvc event (skipping transient worker-data-pvc), got %+v", events)
 	}
 }
+
+func TestClientHelpersCoverage(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/kubedoctor.io/v1alpha1/namespaces/prod/remediationrequests/rem-1/status", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	mux.HandleFunc("/apis/rbac.authorization.k8s.io/v1/namespaces/prod/rolebindings/rb-1", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"metadata":{"name":"rb-1"}}`))
+	})
+	mux.HandleFunc("/apis/rbac.authorization.k8s.io/v1/namespaces/prod/rolebindings/rb-missing", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/apis/rbac.authorization.k8s.io/v1/namespaces/prod/rolebindings", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	mux.HandleFunc("/api/v1/namespaces/prod/pods/web-0/log", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("line1\nline2\n"))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	t.Setenv("KUBE_API_SERVER", srv.URL)
+	t.Setenv("KUBE_BEARER_TOKEN", "tok")
+	t.Setenv("KUBE_SIMULATION_MODE", "false")
+
+	kc := NewClient()
+	ctx := context.Background()
+
+	if err := kc.PatchRemediationRequestStatus(ctx, "prod", "rem-1", `{"status":{"phase":"Executed"}}`, "status"); err != nil {
+		t.Fatalf("PatchRemediationRequestStatus failed: %v", err)
+	}
+	if !kc.ResourceExists(ctx, "rbac.authorization.k8s.io/v1", "RoleBinding", "prod", "rb-1") {
+		t.Fatal("expected rb-1 to exist")
+	}
+	if kc.ResourceExists(ctx, "rbac.authorization.k8s.io/v1", "RoleBinding", "prod", "rb-missing") {
+		t.Fatal("expected rb-missing to not exist")
+	}
+	if err := kc.CreateGenericResource(ctx, "rbac.authorization.k8s.io/v1", "RoleBinding", "prod", `{"metadata":{"name":"rb-new"}}`, "create rb"); err != nil {
+		t.Fatalf("CreateGenericResource failed: %v", err)
+	}
+	logs, err := kc.GetPodLogs(ctx, "prod", "web-0", "app", true, 50)
+	if err != nil || !strings.Contains(logs, "line1") {
+		t.Fatalf("GetPodLogs failed: %q (%v)", logs, err)
+	}
+
+	// Simulation mode helpers
+	t.Setenv("KUBE_SIMULATION_MODE", "true")
+	simKC := NewClient()
+	if sc := simKC.GetDefaultStorageClass(ctx); sc != "gp3-csi" {
+		t.Fatalf("expected simulated default SC gp3-csi, got %q", sc)
+	}
+	if err := simKC.RecreatePendingPVCWithStorageClass(ctx, "ns", "pvc", "standard"); err != nil {
+		t.Fatalf("simulated RecreatePendingPVCWithStorageClass failed: %v", err)
+	}
+	if err := simKC.ApproveCSR(ctx, "csr-sim", "ok"); err != nil {
+		t.Fatalf("simulated ApproveCSR failed: %v", err)
+	}
+	if !simKC.ResourceExists(ctx, "v1", "Pod", "ns", "p") {
+		t.Fatal("expected simulated ResourceExists == true")
+	}
+
+	// Non-2xx error paths for doPatch, doPost, doRequest
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"message":"spec is immutable"}`))
+	}))
+	defer errSrv.Close()
+	t.Setenv("KUBE_API_SERVER", errSrv.URL)
+	t.Setenv("KUBE_BEARER_TOKEN", "tok")
+	t.Setenv("KUBE_SIMULATION_MODE", "false")
+	errKC := NewClient()
+	if err := errKC.doPatch(ctx, "/api/v1/namespaces/ns/pods/p", "application/merge-patch+json", `{}`, "p"); err == nil || !strings.Contains(err.Error(), "spec is immutable") {
+		t.Fatalf("expected doPatch 422 error with body, got: %v", err)
+	}
+	if err := errKC.doPost(ctx, "/api/v1/namespaces/ns/pods", `{}`, "p"); err == nil {
+		t.Fatal("expected doPost 422 error")
+	}
+	if err := errKC.doRequest(ctx, http.MethodPut, "/api/v1/namespaces/ns/pods/p", `{}`, "p"); err == nil || !strings.Contains(err.Error(), "spec is immutable") {
+		t.Fatalf("expected doRequest 422 error with body, got: %v", err)
+	}
+
+	// doPatch 404 returns nil and RecreatePendingPVCWithStorageClass GET 404 returns error
+	notFoundSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer notFoundSrv.Close()
+	t.Setenv("KUBE_API_SERVER", notFoundSrv.URL)
+	nfKC := NewClient()
+	if err := nfKC.doPatch(ctx, "/api/v1/namespaces/ns/pods/p", "application/merge-patch+json", `{}`, "p"); err != nil {
+		t.Fatalf("expected doPatch 404 to return nil, got: %v", err)
+	}
+	if err := nfKC.RecreatePendingPVCWithStorageClass(ctx, "", "pvc", "standard"); err == nil {
+		t.Fatal("expected RecreatePendingPVCWithStorageClass GET 404 error")
+	}
+
+	// IGNORE_NAMESPACES env var (exact match & prefix wildcard)
+	t.Setenv("IGNORE_NAMESPACES", "kube-system, kube-doctor-system, openshift-*")
+	if !isSystemNamespace("kube-system") || !isSystemNamespace("kube-doctor-system") || !isSystemNamespace("openshift-monitoring") {
+		t.Fatal("expected IGNORE_NAMESPACES to match exact and wildcard namespaces")
+	}
+	if isSystemNamespace("payments-prod") {
+		t.Fatal("did not expect payments-prod to be ignored")
+	}
+}

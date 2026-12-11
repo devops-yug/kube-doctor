@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -216,7 +217,7 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 					ownerKind, ownerName := c.resolveOwner(ctx, ns, pod.Metadata.OwnerReferences, pod.Metadata.Name)
 					podLogs := c.fetchPodLogsBestEffort(ctx, ns, pod.Metadata.Name, ics.Name)
 					ev := types.DiagnosticEvent{
-						ID:             fmt.Sprintf("init-error:%s/%s/%s:%d", ns, pod.Metadata.Name, ics.Name, ics.RestartCount),
+						ID:             fmt.Sprintf("init-error:%s/%s/%s", ns, pod.Metadata.Name, ics.Name),
 						ClusterVersion: clusterVer,
 						Namespace:      ns,
 						PodName:        pod.Metadata.Name,
@@ -355,7 +356,7 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 
 					case "CrashLoopBackOff", "RunContainerError", "CreateContainerError", "CreateContainerConfigError", "ContainerCannotRun", "StartError":
 						ev := types.DiagnosticEvent{
-							ID:               fmt.Sprintf("crashloop:%s/%s/%s:%d", ns, ownerKind, ownerName, cs.RestartCount),
+							ID:               fmt.Sprintf("crashloop:%s/%s/%s", ns, ownerKind, ownerName),
 							ClusterVersion:   clusterVer,
 							Namespace:        ns,
 							PodName:          pod.Metadata.Name,
@@ -380,7 +381,7 @@ func (c *Client) ScanClusterHealth(ctx context.Context) ([]types.DiagnosticEvent
 					}
 					podLogs := c.fetchPodLogsBestEffort(ctx, ns, pod.Metadata.Name, cs.Name)
 					ev := types.DiagnosticEvent{
-						ID:               fmt.Sprintf("terminated:%s/%s/%s:%d", ns, ownerKind, ownerName, cs.RestartCount),
+						ID:               fmt.Sprintf("terminated:%s/%s/%s", ns, ownerKind, ownerName),
 						ClusterVersion:   clusterVer,
 						Namespace:        ns,
 						PodName:          pod.Metadata.Name,
@@ -935,6 +936,22 @@ func extractContainerMemory(pod k8sPodItem, containerName string) (limit string,
 }
 
 func isSystemNamespace(ns string) bool {
+	if raw := strings.TrimSpace(os.Getenv("IGNORE_NAMESPACES")); raw != "" {
+		for _, entry := range strings.Split(raw, ",") {
+			pat := strings.TrimSpace(entry)
+			if pat == "" {
+				continue
+			}
+			if strings.HasSuffix(pat, "*") {
+				if strings.HasPrefix(ns, strings.TrimSuffix(pat, "*")) {
+					return true
+				}
+			} else if ns == pat {
+				return true
+			}
+		}
+		return false
+	}
 	switch ns {
 	case "kube-system", "kube-public", "kube-node-lease", "local-path-storage", "kube-doctor-system":
 		return true

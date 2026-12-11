@@ -150,4 +150,18 @@ func TestLLMEngineChatAndDiagnose(t *testing.T) {
 	if err != nil || upResp.TriageAssessment == nil {
 		t.Fatalf("ChatCompletion with DiagnosticEvent failed: %v", err)
 	}
+
+	// 8. LLMProviderInfo and truncateStr helpers
+	info := eng.LLMProviderInfo()
+	if info["activeProvider"] == "" {
+		t.Fatalf("unexpected LLMProviderInfo: %+v", info)
+	}
+	t.Setenv("GEMINI_API_KEY", "test-key")
+	gemEng := NewEngine(ragEng, remEng, kc)
+	if gemInfo := gemEng.LLMProviderInfo(); gemInfo["activeProvider"] != "gemini" {
+		t.Fatalf("expected gemini activeProvider, got %+v", gemInfo)
+	}
+	if truncateStr("  hello world  ", 5) != "hello..." {
+		t.Fatalf("unexpected truncateStr output")
+	}
 }

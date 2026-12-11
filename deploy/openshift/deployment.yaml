@@ -101,6 +101,12 @@ spec:
               value: "8080"
             - name: TLS_PORT
               value: "9443"
+            - name: IGNORE_NAMESPACES
+              valueFrom:
+                configMapKeyRef:
+                  name: kube-doctor-config
+                  key: IGNORE_NAMESPACES
+                  optional: true
             - name: K8S_MCP_SERVER_URL
               value: "http://127.0.0.1:8081/mcp"
             - name: GITOPS_REPO_URL
@@ -108,6 +114,24 @@ spec:
             # Point to in-cluster vLLM / Ollama serving the fine-tuned QLoRA weights
             - name: UPSTREAM_LLM_BASE_URL
               value: "http://kube-doctor-vllm.kube-doctor-system.svc.cluster.local:8000"
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kube-doctor-llm-secrets
+                  key: GEMINI_API_KEY
+                  optional: true
+            - name: GEMINI_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: kube-doctor-config
+                  key: GEMINI_MODEL
+                  optional: true
+            - name: LLM_PROVIDER
+              valueFrom:
+                configMapKeyRef:
+                  name: kube-doctor-config
+                  key: LLM_PROVIDER
+                  optional: true
           volumeMounts:
             - name: serving-cert
               mountPath: /var/serving-cert

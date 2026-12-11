@@ -2,7 +2,11 @@ package remediation
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -369,5 +373,97 @@ func TestExecuteApprovedActionImmutablePodRecreates(t *testing.T) {
 	recreateManifest, _ := mcpClient.calledArgs[2]["resource"].(string)
 	if strings.Contains(recreateManifest, `"resourceVersion"`) || strings.Contains(recreateManifest, `"uid"`) || strings.Contains(recreateManifest, `"status"`) {
 		t.Fatalf("expected server-managed fields stripped from recreated Pod manifest, got: %s", recreateManifest)
+	}
+
+	// Test YAML manifest stripping & helper branches
+	yamlClean := stripServerMetadataFromManifest("apiVersion: v1\nkind: Pod\nmetadata:\n  name: p1\n  uid: u1\n  resourceVersion: \"5\"\n  creationTimestamp: \"2026-01-01T00:00:00Z\"\nstatus:\n  phase: Failed\nspec:\n  containers: []\n")
+	if strings.Contains(yamlClean, "resourceVersion") || strings.Contains(yamlClean, "phase: Failed") || strings.Contains(yamlClean, "uid:") {
+		t.Fatalf("expected YAML server metadata stripped, got:\n%s", yamlClean)
+	}
+	if !isImmutablePodUpdateError(fmt.Errorf("field is immutable")) || isImmutablePodUpdateError(nil) {
+		t.Fatal("unexpected isImmutablePodUpdateError result")
+	}
+
+	// Test remaining ExecuteApprovedAction branches (CSR, PDB, Pod finalizer, default Create-if-missing) + GitOpsManager()
+	if eng.GitOpsManager() == nil {
+		t.Fatal("expected non-nil GitOpsManager")
+	}
+	extraActions := []types.RemediationAction{
+		{TargetAPIVersion: "certificates.k8s.io/v1", TargetKind: "CertificateSigningRequest", TargetName: "csr-node-1", Description: "approve csr"},
+		{TargetAPIVersion: "policy/v1", TargetKind: "PodDisruptionBudget", TargetNamespace: "prod", TargetName: "strict-pdb", PatchPayload: `{"spec":{"maxUnavailable":1}}`},
+		{TargetAPIVersion: "v1", TargetKind: "Pod", TargetNamespace: "prod", TargetName: "stuck-0", Operation: "CLEAR_STALE_FINALIZER_AND_FORCE_DELETE_POD", PatchPayload: `{"metadata":{"finalizers":null}}`},
+		{TargetAPIVersion: "rbac.authorization.k8s.io/v1", TargetKind: "RoleBinding", TargetNamespace: "prod", TargetName: "new-rb", PatchPayload: `{}`},
+	}
+	for _, a := range extraActions {
+		if err := eng.ExecuteApprovedAction(context.Background(), a); err != nil {
+			t.Fatalf("ExecuteApprovedAction(%s) failed: %v", a.TargetKind, err)
+		}
+	}
+
+	// Test handlePodErrorInvestigation when PodLogs is empty (fetches via MCP)
+	assess, err := eng.EvaluateAndAct(context.Background(), types.DiagnosticEvent{
+		Namespace: "error-demo",
+		PodName:   "err-pod",
+		ExitCode:  1,
+		Reason:    "Error",
+	})
+	if err != nil || assess.IssueType != types.IssuePodError {
+		t.Fatalf("expected POD_ERROR from empty PodLogs investigation, got %+v (%v)", assess, err)
+	}
+
+	// Test PDB minAvailable conflict clearing against live mock API
+	var pdbPatched string
+	pdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]any{"minAvailable": 1}})
+			return
+		}
+		if r.Method == http.MethodPatch {
+			b, _ := io.ReadAll(r.Body)
+			pdbPatched = string(b)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer pdbSrv.Close()
+	t.Setenv("KUBE_API_SERVER", pdbSrv.URL)
+	t.Setenv("KUBE_BEARER_TOKEN", "tok")
+	t.Setenv("KUBE_SIMULATION_MODE", "false")
+	liveEng := NewEngine(k8s.NewClient(), gm, mcpClient)
+	if err := liveEng.ExecuteApprovedAction(context.Background(), types.RemediationAction{
+		TargetAPIVersion: "policy/v1",
+		TargetKind:       "PodDisruptionBudget",
+		TargetNamespace:  "prod",
+		TargetName:       "strict-pdb",
+		PatchPayload:     `{"spec":{"maxUnavailable":1}}`,
+	}); err != nil {
+		t.Fatalf("PDB minAvailable conflict remediation failed: %v", err)
+	}
+	if !strings.Contains(pdbPatched, `"minAvailable":null`) {
+		t.Fatalf("expected minAvailable:null in PDB patch, got: %s", pdbPatched)
+	}
+
+	// Test ImagePullBackOff on standard Kubernetes (no ImageDigestMirrorSet CRD) targets workload in ev.Namespace
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "imagedigestmirrorsets.config.openshift.io") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+	}))
+	defer imgSrv.Close()
+	t.Setenv("KUBE_API_SERVER", imgSrv.URL)
+	t.Setenv("KUBE_BEARER_TOKEN", "tok")
+	t.Setenv("KUBE_SIMULATION_MODE", "false")
+	imgEng := NewEngine(k8s.NewClient(), gm, mcpClient)
+	imgAssess, err := imgEng.EvaluateAndAct(context.Background(), types.DiagnosticEvent{
+		Namespace: "imagepull-demo",
+		PodName:   "checkout-ui-1",
+		OwnerKind: "Deployment",
+		OwnerName: "checkout-ui",
+		Reason:    "ImagePullBackOff",
+	})
+	if err != nil || len(imgAssess.PlannedActions) == 0 || imgAssess.PlannedActions[0].TargetNamespace != "imagepull-demo" || imgAssess.PlannedActions[0].TargetKind != "Deployment" {
+		t.Fatalf("expected ImagePullBackOff on non-OCP to target Deployment in imagepull-demo, got %+v (%v)", imgAssess, err)
 	}
 }

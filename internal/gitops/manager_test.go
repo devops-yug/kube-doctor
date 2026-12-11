@@ -299,6 +299,11 @@ func TestGitOpsManagerApprovalsAndOAuth(t *testing.T) {
 	if pending := mgr.ListPendingApprovals(); len(pending) != 1 || pending[0].ID != req4.ID {
 		t.Fatalf("expected only 1 pending approval (%s), got %+v", req4.ID, pending)
 	}
+	mgr.AutoResolvePending(req4.ID, "workload removed")
+	if len(mgr.ListPendingApprovals()) != 0 || !strings.Contains(req4.CRDManifestYAML, "phase: ResolvedExternally") {
+		t.Fatalf("expected req4 auto-resolved externally, got status=%s", req4.Status)
+	}
+	mgr.AutoResolvePending("nonexistent", "noop")
 	if _, err := mgr.HandleSCMWebhook(context.Background(), "gitlab", []byte(`{"object_attributes":{"state":"opened"}}`), nil); err == nil {
 		t.Fatal("expected error for unmerged MR webhook")
 	}
